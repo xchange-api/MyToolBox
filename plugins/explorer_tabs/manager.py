@@ -95,6 +95,7 @@ class ExplorerTabsManager(QObject):
         self._config = config
         self._log = get_logger()
         self._frames = []
+        self._recent_frame = None
         self._managed = set()
         self._pending = []
         self._owned_roots = set()
@@ -214,6 +215,7 @@ class ExplorerTabsManager(QObject):
         self._managed.clear()
         self._pending.clear()
         self._owned_roots = set()
+        self._recent_frame = None
         self._originals = {}
         state.clear(self._state_path)
         self._log.info("资源管理器多标签已停止")
@@ -256,9 +258,64 @@ class ExplorerTabsManager(QObject):
         """
         if frame in self._frames:
             self._frames.remove(frame)
+        if self._recent_frame is frame:
+            self._recent_frame = None
         self._managed.difference_update(hwnds)
         self._refresh_roots()
         self._save_state()
+
+    def touch_frame(self, frame):
+        """记录最近使用的标签组，新窗口默认并进这一组。
+
+        Args:
+            frame: 刚被用户使用的标签外框。
+        """
+        if frame in self._frames:
+            self._recent_frame = frame
+
+    def _should_merge(self):
+        """新窗口是否并入现有标签组。"""
+        return self._config.get("group_mode", "merge") != "separate"
+
+    def _merge_target(self):
+        """返回新窗口应该并入的标签组。
+
+        Returns:
+            最近使用且未在关闭中的外框；没有可用外框时返回 ``None``。
+        """
+        frame = self._recent_frame
+        if (frame is not None and frame in self._frames
+                and not frame.is_closing):
+            return frame
+        for candidate in reversed(self._frames):
+            if not candidate.is_closing:
+                return candidate
+        return None
+
+    def detach_tab(self, frame, hwnd):
+        """把标签拆成独立的标签组，窗口本身不关闭。
+
+        Args:
+            frame: 当前承载该标签的外框。
+            hwnd: 要拆分的资源管理器窗口。
+        """
+        if not self._running or hwnd not in frame.window_hwnds:
+            return
+        info = frame.take_tab(hwnd)
+        if info is None:
+            return
+        rect = win32.get_window_rect(hwnd) or info.snapshot.rect
+        dpi = win32.get_dpi_for_window(hwnd)
+        new_frame = TabsFrame(self, self._config)
+        new_frame.show()
+        new_frame.place_around(rect, dpi, offset=(28, 28))
+        self._frames.append(new_frame)
+        new_frame.add_tab(hwnd, info.snapshot, focus=True)
+        self._managed.add(hwnd)
+        self._recent_frame = new_frame
+        self._refresh_roots()
+        self._save_state()
+        self._log.info(f"标签 {hwnd:#x} 已拆分为独立标签组")
 
     def on_tab_closed(self, hwnd):
         """单个标签页关闭后清理接管记录。
@@ -377,6 +434,8 @@ class ExplorerTabsManager(QObject):
             dpi = win32.get_dpi_for_window(hwnd)
             pending = self._pop_pending()
             frame = pending.frame if pending is not None else None
+            if frame is None and self._should_merge():
+                frame = self._merge_target()
             if frame is None:
                 frame = TabsFrame(self, self._config)
                 frame.show()
@@ -384,6 +443,7 @@ class ExplorerTabsManager(QObject):
                 self._frames.append(frame)
                 created = frame
             frame.add_tab(hwnd, snap, focus=pending is not None)
+            self._recent_frame = frame
             self._managed.add(hwnd)
             self._refresh_roots()
             self._save_state()

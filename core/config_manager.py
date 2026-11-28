@@ -38,6 +38,7 @@ _CONFIG = {
             "adopt_existing": True,
             "shortcuts": True,
             "middle_click_close": True,
+            "group_mode": "merge",
             "theme": "auto",
         },
     },

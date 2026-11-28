@@ -74,6 +74,7 @@ class TabsFrame(QWidget):
         self._windows = {}
         self._active = 0
         self._detaching = False
+        self._closing = False
         self._ticks = 0
 
         self._build_ui()
@@ -152,18 +153,53 @@ class TabsFrame(QWidget):
         """本外框管理的所有窗口句柄。"""
         return set(self._windows)
 
+    @property
+    def is_closing(self):
+        """外框是否正在关闭。"""
+        return self._closing
+
     def snapshot_map(self):
         """返回本外框所有窗口的接管快照 ``{hwnd: snapshot}``。"""
         return {
             hwnd: info.snapshot for hwnd, info in self._windows.items()
         }
 
-    def place_around(self, rect, dpi):
+    def take_tab(self, hwnd):
+        """从本外框摘下一个标签，但不关闭对应窗口。
+
+        用于「在新窗口中打开」：窗口原样保留，只是换成独立外框承载。
+
+        Args:
+            hwnd: 要摘下的窗口句柄。
+
+        Returns:
+            被摘下的 ``TabInfo``；句柄不属于本外框时返回 ``None``。
+        """
+        info = self._windows.pop(hwnd, None)
+        if info is None:
+            return None
+        index = self._index_of(hwnd)
+        if index >= 0:
+            self.tabbar.removeTab(index)
+        if not self._windows:
+            self.close()
+            return info
+        if hwnd == self._active:
+            self._active = 0
+            new_index = min(max(index, 0), self.tabbar.count() - 1)
+            new_hwnd = self._hwnd_at(new_index)
+            if new_hwnd:
+                self._activate(new_hwnd)
+        self._update_frame_title()
+        return info
+
+    def place_around(self, rect, dpi, offset=(0, 0)):
         """把外框套在资源管理器窗口外面。
 
         Args:
             rect: 资源管理器窗口的屏幕矩形。
             dpi: 该窗口所在显示器的 DPI。
+            offset: 外框位置的额外偏移，用于拆分标签时与原来的外框错开。
         """
         hwnd = int(self.winId())
         scale = dpi / 96.0
@@ -174,6 +210,10 @@ class TabsFrame(QWidget):
         )
         outer = win32.adjust_client_rect(
             client, win32.get_style(hwnd), win32.get_exstyle(hwnd), dpi)
+        outer = (
+            outer[0] + offset[0], outer[1] + offset[1],
+            outer[2], outer[3],
+        )
         outer = logic.clamp_rect(
             outer, win32.get_work_area_for_rect(outer))
         win32.set_window_pos(hwnd, outer)
@@ -284,6 +324,7 @@ class TabsFrame(QWidget):
             hwnd, win32.SW_SHOW if focus else win32.SW_SHOWNOACTIVATE)
         if focus:
             win32.set_foreground(hwnd)
+            self._manager.touch_frame(self)
         self._update_frame_title()
 
     def _park(self, hwnd):
@@ -363,6 +404,7 @@ class TabsFrame(QWidget):
         covered = False
         foreground = win32.get_foreground_window()
         if info is not None and foreground in (info.hwnd, int(self.winId())):
+            self._manager.touch_frame(self)
             rect = self._content_rect()
             if rect is not None:
                 covered = self._frame_covered(rect)
@@ -458,7 +500,18 @@ class TabsFrame(QWidget):
             others_action = menu.addAction("关闭其他标签页")
             others_action.triggered.connect(
                 lambda: self._close_others(index))
+            if self.tabbar.count() > 1:
+                menu.addSeparator()
+                detach_action = menu.addAction("在新窗口中打开")
+                detach_action.triggered.connect(
+                    lambda: self._detach(index))
         menu.exec(self.tabbar.mapToGlobal(pos))
+
+    def _detach(self, index):
+        """把指定标签拆成独立的标签组。"""
+        hwnd = self._hwnd_at(index)
+        if hwnd:
+            self._manager.detach_tab(self, hwnd)
 
     def _close_others(self, index):
         """关闭除指定标签外的其他标签。"""
@@ -516,11 +569,13 @@ class TabsFrame(QWidget):
                         info.hwnd, win32.SW_SHOWNOACTIVATE)
         elif event.type() == QEvent.Type.ActivationChange:
             if self.isActiveWindow():
+                self._manager.touch_frame(self)
                 self._sync_geometry(raise_top=True)
         super().changeEvent(event)
 
     def closeEvent(self, event):
         """关闭外框时一并关闭所有标签窗口。"""
+        self._closing = True
         self._timer.stop()
         hwnds = set(self._windows)
         if not self._detaching:
