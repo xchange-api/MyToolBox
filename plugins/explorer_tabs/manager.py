@@ -1,0 +1,496 @@
+"""资源管理器多标签的核心调度。
+
+负责发现新的文件夹窗口、把它们装进 ``TabsFrame``、处理快捷键，并在
+插件停用时还原窗口。
+"""
+
+import sys
+import time
+from dataclasses import dataclass
+
+from PySide6.QtCore import QFileInfo, QObject, QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication, QStyle
+
+from core import get_app_dir
+from core.logger import get_logger
+from plugins.explorer_tabs import state, win32
+from plugins.explorer_tabs.frame import TabsFrame
+from plugins.explorer_tabs.shortcuts import KeyboardHook
+from plugins.explorer_tabs.shell import ShellWindows
+
+EVENT_OBJECT_SHOW = 0x8002
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+OBJID_WINDOW = 0
+SCAN_INTERVAL_MS = 600
+CLOVER_CHECK_MS = 5000
+PENDING_TIMEOUT = 6.0
+# 发现新窗口后延迟一小会儿再接管，等资源管理器把窗口摆到最终位置
+ADOPT_DELAY_MS = 200
+
+
+@dataclass
+class _PendingTab:
+    """一次「新建标签页」请求，等待新窗口出现后接管。"""
+
+    frame: TabsFrame
+    deadline: float
+
+
+def restore_leftovers(log):
+    """还原上次异常退出后残留的无边框资源管理器窗口。
+
+    只在插件处于停用状态时调用：插件仍启用时启动后会重新接管窗口，
+    先还原再接管会多一次闪烁。
+
+    Args:
+        log: 日志对象。
+
+    Returns:
+        实际还原的窗口数量。
+    """
+    path = state.state_path(get_app_dir())
+    entries = state.load(path)
+    if not entries:
+        return 0
+    if win32.is_clover_running():
+        # Clover 可能已经接管了这些窗口，贸然修改样式会打乱它的布局；
+        # 保留状态文件，等 Clover 退出后还能再修
+        log.info("检测到 Clover，暂不还原残留窗口")
+        return 0
+
+    restored = 0
+    for item in entries:
+        snap = win32.WindowSnapshot.from_dict(item)
+        if snap is None or not win32.is_window(snap.hwnd):
+            continue
+        if not snap.style & win32.WS_CAPTION:
+            continue
+        if win32.get_style(snap.hwnd) & win32.WS_CAPTION:
+            continue
+        try:
+            win32.restore_window(snap)
+            restored += 1
+        except Exception as error:
+            log.debug(f"还原残留窗口 {snap.hwnd:#x} 失败: {error}")
+    state.clear(path)
+    if restored:
+        log.info(f"已还原 {restored} 个残留的资源管理器窗口")
+    return restored
+
+
+class ExplorerTabsManager(QObject):
+    """管理所有标签页外框与全局钩子。"""
+
+    def __init__(self, app, config):
+        """保存宿主引用与配置。
+
+        Args:
+            app: ``MyToolBoxApp``，提供 ``schedule_ui``。
+            config: 插件配置字典。
+        """
+        super().__init__(app)
+        self._app = app
+        self._config = config
+        self._log = get_logger()
+        self._frames = []
+        self._managed = set()
+        self._pending = []
+        self._owned_roots = set()
+        self._shell = ShellWindows()
+        self._icon_provider = None
+        self._icon_cache = {}
+        self._default_icon = None
+        self._blocked = False
+        self._running = False
+        self._state_path = state.state_path(get_app_dir())
+        self._originals = {}
+        self._hook = None
+        self._hook_proc = None
+        self._adopt_queue = set()
+        self._keyboard = None
+        self._scan_timer = None
+        self._clover_timer = None
+
+    @property
+    def log(self):
+        """插件日志对象。"""
+        return self._log
+
+    @property
+    def shell(self):
+        """Shell COM 查询器。"""
+        return self._shell
+
+    @property
+    def is_running(self):
+        """是否正在接管窗口。"""
+        return self._running
+
+    def icon_for(self, path):
+        """按路径返回标签页图标，结果按路径缓存。
+
+        Args:
+            path: 本地路径；``None`` 时返回默认文件夹图标。
+        """
+        if self._default_icon is None:
+            style = QApplication.instance().style()
+            self._default_icon = style.standardIcon(
+                QStyle.StandardPixmap.SP_DirIcon)
+        if not path:
+            return self._default_icon
+        if path in self._icon_cache:
+            return self._icon_cache[path]
+        if self._icon_provider is None:
+            from PySide6.QtWidgets import QFileIconProvider
+            self._icon_provider = QFileIconProvider()
+        try:
+            icon = self._icon_provider.icon(QFileInfo(path))
+        except Exception:
+            icon = QIcon()
+        if icon.isNull():
+            icon = self._default_icon
+        self._icon_cache[path] = icon
+        return icon
+
+    def start(self):
+        """启动发现逻辑、WinEvent 钩子和快捷键钩子。"""
+        if self._running:
+            return
+        if sys.platform != "win32":
+            return
+        if sys.getwindowsversion().build >= 22621:
+            self._log.warning(
+                "当前 Windows 已自带资源管理器标签页，多标签插件不启动")
+            self._blocked = True
+            return
+        if win32.is_clover_running():
+            self._log.warning(
+                "检测到 Clover 正在运行，多标签插件暂停；"
+                "请退出并卸载 Clover 后重新启用本插件")
+            self._blocked = True
+            return
+
+        self._running = True
+        self._originals = self._load_originals()
+        self._install_hook()
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setInterval(SCAN_INTERVAL_MS)
+        self._scan_timer.timeout.connect(self._scan)
+        self._scan_timer.start()
+        self._clover_timer = QTimer(self)
+        self._clover_timer.setInterval(CLOVER_CHECK_MS)
+        self._clover_timer.timeout.connect(self._check_clover)
+        self._clover_timer.start()
+
+        if self._config.get("shortcuts", True):
+            self._keyboard = KeyboardHook(
+                self._is_our_foreground, self._dispatch_shortcut)
+            self._keyboard.start()
+
+        if self._config.get("adopt_existing", True):
+            QTimer.singleShot(0, self._scan)
+        self._log.info("资源管理器多标签已启动")
+
+    def stop(self):
+        """停止所有钩子并还原被接管的窗口。"""
+        if not self._running:
+            return
+        self._running = False
+        for timer in (self._scan_timer, self._clover_timer):
+            if timer is not None:
+                timer.stop()
+                timer.deleteLater()
+        self._scan_timer = None
+        self._clover_timer = None
+        self._uninstall_hook()
+        if self._keyboard is not None:
+            self._keyboard.stop()
+            self._keyboard = None
+        for frame in list(self._frames):
+            frame.detach_all()
+        self._frames.clear()
+        self._managed.clear()
+        self._pending.clear()
+        self._owned_roots = set()
+        self._originals = {}
+        state.clear(self._state_path)
+        self._log.info("资源管理器多标签已停止")
+
+    def request_new_tab(self, frame):
+        """为指定外框新建一个标签页。
+
+        Args:
+            frame: 发起请求的 ``TabsFrame``。
+        """
+        if not self._running:
+            return
+        target = self._new_tab_target(frame)
+        self._pending.append(
+            _PendingTab(frame, time.monotonic() + PENDING_TIMEOUT))
+        if not self._shell.open_new_window(target):
+            self._pending.pop()
+            self._log.warning("新建标签页失败：无法启动资源管理器窗口")
+
+    def _new_tab_target(self, frame):
+        """决定新标签页打开的位置。
+
+        优先沿用当前标签的本地路径；虚拟位置只在 ``shell:`` 协议下
+        直接传给资源管理器，其余情况退回 C 盘，避免打开失败。
+        """
+        path = frame.active_path
+        if path:
+            return path
+        url = self._shell.location_url(frame.active_hwnd)
+        if url and url.lower().startswith("shell:"):
+            return url
+        return "C:\\"
+
+    def on_frame_closed(self, frame, hwnds):
+        """外框关闭后清理引用。
+
+        Args:
+            frame: 已关闭的外框。
+            hwnds: 该外框曾管理的窗口句柄集合。
+        """
+        if frame in self._frames:
+            self._frames.remove(frame)
+        self._managed.difference_update(hwnds)
+        self._refresh_roots()
+        self._save_state()
+
+    def on_tab_closed(self, hwnd):
+        """单个标签页关闭后清理接管记录。
+
+        Args:
+            hwnd: 已关闭的资源管理器窗口句柄。
+        """
+        self._managed.discard(hwnd)
+        self._refresh_roots()
+        self._save_state()
+
+    def _load_originals(self):
+        """读取上次异常退出时留下的接管快照。
+
+        Returns:
+            ``{hwnd: WindowSnapshot}``；没有记录或文件损坏时为空字典。
+        """
+        originals = {}
+        for item in state.load(self._state_path):
+            snap = win32.WindowSnapshot.from_dict(item)
+            if snap is not None:
+                originals[snap.hwnd] = snap
+        return originals
+
+    def _save_state(self):
+        """把当前所有接管快照写到磁盘，供崩溃后修复窗口使用。"""
+        merged = {}
+        for frame in self._frames:
+            merged.update(frame.snapshot_map())
+        if not state.save(self._state_path, merged.values()):
+            self._log.debug("写入接管状态文件失败，崩溃后可能无法自动修复窗口")
+
+    def _install_hook(self):
+        """安装 ``EVENT_OBJECT_SHOW`` 钩子，尽快接管新窗口。"""
+        self._hook_proc = win32.WinEventProc(self._on_win_event)
+        self._hook = win32.user32.SetWinEventHook(
+            EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None,
+            self._hook_proc, 0, 0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+
+    def _uninstall_hook(self):
+        """卸载 WinEvent 钩子。"""
+        if self._hook:
+            win32.user32.UnhookWinEvent(self._hook)
+            self._hook = None
+        self._hook_proc = None
+
+    def _on_win_event(self, hook, event, hwnd, id_object, id_child,
+                      thread_id, event_time):
+        """窗口显示事件：只关心资源管理器文件夹窗口。"""
+        if id_object != OBJID_WINDOW or id_child != 0:
+            return
+        if win32.get_class_name(hwnd) != "CabinetWClass":
+            return
+        self._adopt_queue.add(int(hwnd))
+        QTimer.singleShot(0, self._drain_adopt_queue)
+
+    def _drain_adopt_queue(self):
+        """处理 WinEvent 收集到的待接管窗口。
+
+        ``EVENT_OBJECT_SHOW`` 触发时窗口往往还没摆到最终位置（比如资源
+        管理器正在恢复最大化状态），等一小会儿再接管，记录的原始矩形
+        和最大化状态才准确。
+        """
+        if not self._running:
+            return
+        while self._adopt_queue:
+            hwnd = self._adopt_queue.pop()
+            QTimer.singleShot(
+                ADOPT_DELAY_MS, lambda h=hwnd: self._try_adopt(h, 3))
+
+    def _try_adopt(self, hwnd, retries):
+        """尝试接管窗口；窗口还没准备好时短暂重试。"""
+        if not self._running or self._blocked:
+            return
+        if hwnd in self._managed:
+            return
+        if self._is_adoptable(hwnd):
+            self._adopt(hwnd)
+        elif retries > 0:
+            QTimer.singleShot(
+                120, lambda: self._try_adopt(hwnd, retries - 1))
+
+    def _scan(self):
+        """兜底扫描，防止漏掉 WinEvent。"""
+        if not self._running or self._blocked:
+            return
+        for hwnd in win32.enum_windows():
+            if hwnd in self._managed:
+                continue
+            if self._is_adoptable(hwnd):
+                self._try_adopt(hwnd, 0)
+
+    def _is_adoptable(self, hwnd):
+        """判断窗口是否应该被接管。
+
+        除了普通的文件夹窗口，上次异常退出留下的无边框窗口（样式里已经
+        带着 ``WS_EX_TOOLWINDOW``）也要接管回来：状态文件里有它的原始
+        样式，接管后停用插件才能真正还原。
+        """
+        if hwnd in self._originals:
+            return (
+                win32.is_window(hwnd)
+                and win32.get_class_name(hwnd) == "CabinetWClass"
+                and win32.is_explorer_process(win32.get_pid(hwnd)))
+        return win32.is_candidate(hwnd)
+
+    def _adopt(self, hwnd):
+        """接管一个资源管理器窗口。"""
+        snap = None
+        created = None
+        try:
+            snap = self._with_original(hwnd, win32.snapshot(hwnd))
+            win32.make_borderless(snap)
+            rect = win32.get_window_rect(hwnd) or snap.rect
+            dpi = win32.get_dpi_for_window(hwnd)
+            pending = self._pop_pending()
+            frame = pending.frame if pending is not None else None
+            if frame is None:
+                frame = TabsFrame(self, self._config)
+                frame.show()
+                frame.place_around(rect, dpi)
+                self._frames.append(frame)
+                created = frame
+            frame.add_tab(hwnd, snap, focus=pending is not None)
+            self._managed.add(hwnd)
+            self._refresh_roots()
+            self._save_state()
+            self._log.info(f"已接管资源管理器窗口 {hwnd:#x}")
+        except Exception as error:
+            self._log.error(f"接管窗口 {hwnd:#x} 失败: {error}")
+            if created is not None and not created.window_hwnds:
+                created.close()
+            if snap is not None:
+                try:
+                    win32.restore_window(snap)
+                except Exception:
+                    pass
+
+    def _with_original(self, hwnd, snap):
+        """修正「上次异常退出」时丢失的原始样式。
+
+        如果磁盘上记录过这个窗口还是带标题栏的，而现在它已经是无边框，
+        说明是上次没来得及还原；此时沿用磁盘上的原始样式，保证以后停用
+        插件能真正把窗口还原回带标题栏的样子。
+
+        Args:
+            hwnd: 窗口句柄。
+            snap: 刚刚抓取的当前状态。
+
+        Returns:
+            用于还原的 ``WindowSnapshot``。
+        """
+        original = self._originals.get(hwnd)
+        if original is None:
+            return snap
+        if not original.style & win32.WS_CAPTION:
+            return snap
+        if snap.style & win32.WS_CAPTION:
+            return snap
+        return win32.WindowSnapshot(
+            hwnd=hwnd,
+            style=original.style,
+            exstyle=original.exstyle,
+            owner=original.owner,
+            rect=snap.rect,
+            was_zoomed=snap.was_zoomed,
+        )
+
+    def _pop_pending(self):
+        """取出一个未过期的建标签请求。"""
+        now = time.monotonic()
+        self._pending = [
+            item for item in self._pending if item.deadline > now]
+        for index, item in enumerate(self._pending):
+            if item.frame in self._frames:
+                return self._pending.pop(index)
+        return None
+
+    def _dispatch_shortcut(self, action):
+        """从钩子线程把动作投递到 UI 线程。"""
+        self._app.schedule_ui(
+            lambda: self._handle_shortcut(action))
+
+    def _handle_shortcut(self, action):
+        """在 UI 线程执行标签页动作。"""
+        frame = self._frame_for_foreground()
+        if frame is None:
+            return
+        if action == "new_tab":
+            frame.new_tab()
+        elif action == "close_tab":
+            frame.close_tab(frame.active_hwnd)
+        elif action == "next_tab":
+            frame.activate_relative(1)
+        elif action == "prev_tab":
+            frame.activate_relative(-1)
+        elif action.startswith("select_"):
+            token = action.split("_", 1)[1]
+            frame.activate_nth(
+                9 if token == "last" else int(token))
+
+    def _is_our_foreground(self):
+        """前台窗口是否属于本插件（在钩子线程调用）。"""
+        foreground = win32.get_foreground_window()
+        if not foreground:
+            return False
+        return win32.get_root(foreground) in self._owned_roots
+
+    def _frame_for_foreground(self):
+        """返回前台窗口所属的外框。"""
+        foreground = win32.get_foreground_window()
+        if not foreground:
+            return None
+        root = win32.get_root(foreground)
+        for frame in self._frames:
+            if int(frame.winId()) == root or root in frame.window_hwnds:
+                return frame
+        return None
+
+    def _refresh_roots(self):
+        """刷新供钩子线程读取的窗口集合。"""
+        roots = set()
+        for frame in self._frames:
+            if frame.isVisible():
+                roots.add(int(frame.winId()))
+                roots.update(frame.window_hwnds)
+        self._owned_roots = roots
+
+    def _check_clover(self):
+        """运行中检测到 Clover 时自动停用，避免两个工具互相抢窗口。"""
+        if win32.is_clover_running():
+            self._log.warning(
+                "检测到 Clover 启动，多标签插件自动停止以避免冲突")
+            self.stop()

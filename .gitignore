@@ -11,6 +11,10 @@ __pycache__/
 
 # Runtime config (generated from code)
 config.json
+explorer_tabs_state.json
+
+# Virtualenv
+.venv/
 
 # IDE
 .idea/

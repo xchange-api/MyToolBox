@@ -1,0 +1,532 @@
+"""承载资源管理器窗口的标签页外框。"""
+
+from dataclasses import dataclass
+
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtWidgets import (
+    QHBoxLayout, QMenu, QTabBar, QToolButton, QVBoxLayout, QWidget,
+)
+
+import plugins.explorer_tabs.logic as logic
+import plugins.explorer_tabs.theme as theme
+import plugins.explorer_tabs.win32 as win32
+
+
+@dataclass
+class TabInfo:
+    """一个标签页对应的资源管理器窗口。"""
+
+    hwnd: int
+    snapshot: win32.WindowSnapshot
+    title: str
+    path: object = None
+
+
+class ExplorerTabBar(QTabBar):
+    """补充双击空白新建、中键关闭两个交互。"""
+
+    empty_double_clicked = Signal()
+    tab_middle_clicked = Signal(int)
+
+    def mouseDoubleClickEvent(self, event):
+        """双击标签栏空白处时请求新建标签页。"""
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self.tabAt(event.position().toPoint()) < 0):
+            self.empty_double_clicked.emit()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        """中键点击标签时请求关闭。"""
+        if event.button() == Qt.MouseButton.MiddleButton:
+            index = self.tabAt(event.position().toPoint())
+            if index >= 0:
+                self.tab_middle_clicked.emit(index)
+                return
+        super().mouseReleaseEvent(event)
+
+
+class TabsFrame(QWidget):
+    """一个资源管理器窗口外框，内部按标签切换多个原生窗口。"""
+
+    TAB_ROW_HEIGHT = 38
+    # 暂不显示的标签窗口挪到这个坐标（屏幕上不可见，但仍处于显示状态）
+    PARKED_X = -32000
+    PARKED_Y = -32000
+
+    def __init__(self, manager, config):
+        """构建标签栏与内容区。
+
+        Args:
+            manager: ``ExplorerTabsManager``，提供 Shell 查询与图标缓存。
+            config: 插件配置字典。
+        """
+        super().__init__(None, Qt.WindowType.Window)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        # 接管已有窗口时外框不能抢焦点，否则启动瞬间会把前台窗口切走
+        self.setAttribute(
+            Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setWindowTitle("资源管理器")
+        self.setMinimumSize(640, 420)
+
+        self._manager = manager
+        self._config = config
+        self._windows = {}
+        self._active = 0
+        self._detaching = False
+        self._ticks = 0
+
+        self._build_ui()
+        self._timer = QTimer(self)
+        self._timer.setInterval(400)
+        self._timer.timeout.connect(self._on_tick)
+        self._timer.start()
+
+    def _build_ui(self):
+        """创建标签栏、新建按钮和内容占位区。"""
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        row = QWidget(self)
+        row.setObjectName("tabBarRow")
+        row.setFixedHeight(self.TAB_ROW_HEIGHT)
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(6, 4, 6, 0)
+        row_layout.setSpacing(2)
+
+        self.tabbar = ExplorerTabBar(row)
+        self.tabbar.setMovable(True)
+        self.tabbar.setTabsClosable(True)
+        self.tabbar.setElideMode(Qt.TextElideMode.ElideRight)
+        self.tabbar.setUsesScrollButtons(True)
+        self.tabbar.setExpanding(False)
+        self.tabbar.setDrawBase(False)
+        self.tabbar.setDocumentMode(True)
+        self.tabbar.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+
+        self.new_button = QToolButton(row)
+        self.new_button.setObjectName("newTabButton")
+        self.new_button.setText("+")
+        self.new_button.setToolTip("新建标签页 (Ctrl+T)")
+        self.new_button.setAutoRaise(True)
+        self.new_button.setFixedSize(26, 26)
+
+        row_layout.addWidget(self.tabbar, 1)
+        row_layout.addWidget(self.new_button)
+
+        self.content = QWidget(self)
+        self.content.setObjectName("content")
+        self.content.setAttribute(
+            Qt.WidgetAttribute.WA_NativeWindow, True)
+        self.content.setAutoFillBackground(True)
+
+        root.addWidget(row)
+        root.addWidget(self.content, 1)
+        self.setStyleSheet(
+            theme.stylesheet(self._config.get("theme", "auto")))
+
+        self.tabbar.tabBarClicked.connect(self._on_tab_clicked)
+        self.tabbar.tabCloseRequested.connect(self._on_close_requested)
+        self.tabbar.empty_double_clicked.connect(
+            lambda: self.new_tab())
+        self.tabbar.tab_middle_clicked.connect(self._on_middle_clicked)
+        self.tabbar.customContextMenuRequested.connect(
+            self._on_context_menu)
+        self.new_button.clicked.connect(lambda: self.new_tab())
+
+    @property
+    def active_hwnd(self):
+        """当前标签页的窗口句柄。"""
+        return self._active
+
+    @property
+    def active_path(self):
+        """当前标签页的本地路径。"""
+        info = self._windows.get(self._active)
+        return info.path if info else None
+
+    @property
+    def window_hwnds(self):
+        """本外框管理的所有窗口句柄。"""
+        return set(self._windows)
+
+    def snapshot_map(self):
+        """返回本外框所有窗口的接管快照 ``{hwnd: snapshot}``。"""
+        return {
+            hwnd: info.snapshot for hwnd, info in self._windows.items()
+        }
+
+    def place_around(self, rect, dpi):
+        """把外框套在资源管理器窗口外面。
+
+        Args:
+            rect: 资源管理器窗口的屏幕矩形。
+            dpi: 该窗口所在显示器的 DPI。
+        """
+        hwnd = int(self.winId())
+        scale = dpi / 96.0
+        tab_height = int(round(self.TAB_ROW_HEIGHT * scale))
+        client = (
+            rect[0], rect[1] - tab_height,
+            rect[2], rect[3] + tab_height,
+        )
+        outer = win32.adjust_client_rect(
+            client, win32.get_style(hwnd), win32.get_exstyle(hwnd), dpi)
+        outer = logic.clamp_rect(
+            outer, win32.get_work_area_for_rect(outer))
+        win32.set_window_pos(hwnd, outer)
+
+    def add_tab(self, hwnd, snapshot, activate=True, focus=True):
+        """把一个已接管的资源管理器窗口加为标签页。
+
+        Args:
+            hwnd: 资源管理器窗口句柄。
+            snapshot: 接管前的 ``WindowSnapshot``。
+            activate: 是否立刻切换到这个标签。
+            focus: 切换后是否把焦点给资源管理器窗口。批量接管已有窗口
+                时传 ``False``，避免启动瞬间抢走前台焦点。
+        """
+        title = win32.get_window_text(hwnd) or "资源管理器"
+        path = self._manager.shell.location_path(hwnd)
+        icon = self._manager.icon_for(path)
+        self._windows[hwnd] = TabInfo(
+            hwnd=hwnd, snapshot=snapshot, title=title, path=path)
+        index = self.tabbar.addTab(icon, title)
+        self.tabbar.setTabData(index, hwnd)
+        self.tabbar.setTabToolTip(index, path or title)
+        if activate or not self._active:
+            self._activate(hwnd, focus=focus)
+
+    def new_tab(self):
+        """请求在当前位置新建标签页。"""
+        self._manager.request_new_tab(self)
+
+    def close_tab(self, hwnd):
+        """关闭指定标签页。"""
+        if hwnd not in self._windows:
+            return
+        index = self._index_of(hwnd)
+        next_hwnd = 0
+        if hwnd == self._active and len(self._windows) > 1:
+            next_hwnd = self._hwnd_at(
+                (index + 1) % self.tabbar.count())
+        if next_hwnd:
+            self._activate(next_hwnd)
+        else:
+            self._park(hwnd)
+        self._remove_tab(hwnd)
+        if win32.is_window(hwnd):
+            win32.post_close(hwnd)
+
+    def activate_relative(self, delta):
+        """相对当前标签切换，``delta`` 为 +1/-1。"""
+        count = self.tabbar.count()
+        if count < 2:
+            return
+        index = self._index_of(self._active)
+        if index < 0:
+            return
+        hwnd = self._hwnd_at((index + delta) % count)
+        if hwnd:
+            self._activate(hwnd)
+
+    def activate_nth(self, number):
+        """激活第 ``number`` 个标签；9 表示最后一个。"""
+        count = self.tabbar.count()
+        if count == 0:
+            return
+        index = count - 1 if number >= 9 else number - 1
+        if 0 <= index < count:
+            hwnd = self._hwnd_at(index)
+            if hwnd:
+                self._activate(hwnd)
+
+    def detach_all(self):
+        """还原所有窗口并关闭外框（停用插件时调用）。"""
+        self._detaching = True
+        self._timer.stop()
+        base = self._content_rect()
+        work = (
+            win32.get_work_area_for_rect(base) if base
+            else win32.get_work_area(int(self.winId())))
+        items = sorted(
+            self._windows.items(), key=lambda item: item[0] != self._active)
+        for offset, (hwnd, info) in enumerate(items):
+            if not win32.is_window(hwnd):
+                continue
+            if base is None:
+                rect = info.snapshot.rect
+            else:
+                rect = logic.clamp_rect(
+                    (base[0] + offset * 28, base[1] + offset * 28,
+                     base[2], base[3]), work)
+            win32.restore_window(info.snapshot, rect)
+        self._windows.clear()
+        self.close()
+
+    def _activate(self, hwnd, focus=True):
+        """切换当前标签，并显示对应的原生窗口。"""
+        info = self._windows.get(hwnd)
+        if info is None:
+            return
+        if hwnd != self._active:
+            old = self._windows.get(self._active)
+            if old and win32.is_window(old.hwnd):
+                self._park(old.hwnd)
+            self._active = hwnd
+        index = self._index_of(hwnd)
+        if index >= 0 and self.tabbar.currentIndex() != index:
+            self.tabbar.setCurrentIndex(index)
+        self._sync_geometry(raise_top=True)
+        win32.show_window(
+            hwnd, win32.SW_SHOW if focus else win32.SW_SHOWNOACTIVATE)
+        if focus:
+            win32.set_foreground(hwnd)
+        self._update_frame_title()
+
+    def _park(self, hwnd):
+        """把暂时不显示的标签窗口挪到屏幕外。
+
+        不能用 ``SW_HIDE``：资源管理器被隐藏后再次显示时，功能区标题行
+        会停止绘制，切换标签后只剩一片空白。挪到屏幕外不会触发这个
+        问题，窗口也始终处于「已显示」状态。
+
+        Args:
+            hwnd: 要挪走的资源管理器窗口。
+        """
+        rect = win32.get_window_rect(hwnd)
+        if rect is None:
+            return
+        win32.set_window_pos(
+            hwnd, (self.PARKED_X, self.PARKED_Y, rect[2], rect[3]))
+
+    def _sync_geometry(self, raise_top=False):
+        """让当前标签的窗口贴住内容区。"""
+        if not self.isVisible() or self.isMinimized():
+            return
+        info = self._windows.get(self._active)
+        if info is None or not win32.is_window(info.hwnd):
+            return
+        rect = self._content_rect()
+        if rect is None:
+            return
+        if raise_top:
+            # 先把内容窗口置顶，再把外框插到它正下方：两者都压在其他程序
+            # 前面，且内容窗口始终盖住外框的内容区
+            win32.raise_window(info.hwnd)
+            win32.place_below(int(self.winId()), info.hwnd)
+        if win32.get_window_rect(info.hwnd) != rect or raise_top:
+            win32.move_window(
+                info.hwnd, rect, show=True, raise_top=raise_top)
+        elif win32.is_iconic(info.hwnd):
+            win32.show_window(info.hwnd, win32.SW_RESTORE)
+
+    def _content_rect(self):
+        """返回内容区在屏幕上的矩形（物理像素）。"""
+        rect = win32.get_window_rect(int(self.content.winId()))
+        if not rect or rect[2] <= 1 or rect[3] <= 1:
+            return None
+        return rect
+
+    def _on_tick(self):
+        """定时同步标题、路径与几何位置。"""
+        if self._detaching:
+            return
+        for hwnd in list(self._windows):
+            if not win32.is_window(hwnd):
+                self._remove_tab(hwnd)
+        if not self._windows:
+            return
+
+        info = self._windows.get(self._active)
+        if info is not None:
+            title = win32.get_window_text(info.hwnd)
+            if title and title != info.title:
+                info.title = title
+                index = self._index_of(info.hwnd)
+                if index >= 0:
+                    self.tabbar.setTabText(index, title)
+                self._update_frame_title()
+
+        self._ticks += 1
+        if self._ticks % 5 == 0:
+            info = self._windows.get(self._active)
+            if info is not None:
+                self._refresh_meta(info)
+                if win32.get_style(info.hwnd) & win32.WS_CAPTION:
+                    win32.apply_borderless_style(info.hwnd)
+        # 正在使用资源管理器内容区（或点到了标签栏）时，如果标签栏被别的
+        # 程序盖住（比如从别的窗口 Alt+Tab 回来、或最小化后还原），就把
+        # 外框和内容窗口一起抬回最前
+        covered = False
+        foreground = win32.get_foreground_window()
+        if info is not None and foreground in (info.hwnd, int(self.winId())):
+            rect = self._content_rect()
+            if rect is not None:
+                covered = self._frame_covered(rect)
+        self._sync_geometry(raise_top=covered)
+
+    def _frame_covered(self, content_rect):
+        """判断标签栏位置是否被其他窗口遮住。
+
+        Args:
+            content_rect: 当前内容区矩形（物理像素）。
+
+        Returns:
+            标签栏中间点最上层窗口不是本外框时返回 ``True``。
+        """
+        point = (content_rect[0] + 60, content_rect[1] - 10)
+        top = win32.window_from_point(*point)
+        if not top:
+            return False
+        return win32.get_root(top) != int(self.winId())
+
+    def _refresh_meta(self, info):
+        """刷新当前标签的路径、图标和提示。"""
+        path = self._manager.shell.location_path(info.hwnd)
+        if not path or path == info.path:
+            return
+        info.path = path
+        icon = self._manager.icon_for(path)
+        index = self._index_of(info.hwnd)
+        if index >= 0:
+            self.tabbar.setTabIcon(index, icon)
+            self.tabbar.setTabToolTip(index, path)
+        if info.hwnd == self._active:
+            self.setWindowIcon(icon)
+
+    def _update_frame_title(self):
+        """用当前标签的标题更新外框标题和图标。"""
+        info = self._windows.get(self._active)
+        if info is None:
+            return
+        self.setWindowTitle(f"{info.title} - MyToolBox")
+        icon = self._manager.icon_for(info.path)
+        if not icon.isNull():
+            self.setWindowIcon(icon)
+
+    def _remove_tab(self, hwnd):
+        """从标签栏移除窗口，必要时关闭外框。"""
+        self._windows.pop(hwnd, None)
+        self._manager.on_tab_closed(hwnd)
+        index = self._index_of(hwnd)
+        if index >= 0:
+            self.tabbar.removeTab(index)
+        if not self._windows:
+            self.close()
+            return
+        if hwnd == self._active:
+            new_index = min(max(index, 0), self.tabbar.count() - 1)
+            self._active = 0
+            new_hwnd = self._hwnd_at(new_index)
+            if new_hwnd:
+                self._activate(new_hwnd)
+        self._update_frame_title()
+
+    def _on_tab_clicked(self, index):
+        """用户点击标签时切换。"""
+        hwnd = self._hwnd_at(index)
+        if hwnd:
+            self._activate(hwnd)
+
+    def _on_close_requested(self, index):
+        """点击标签关闭按钮。"""
+        hwnd = self._hwnd_at(index)
+        if hwnd:
+            self.close_tab(hwnd)
+
+    def _on_middle_clicked(self, index):
+        """中键关闭标签（可配置）。"""
+        if not self._config.get("middle_click_close", True):
+            return
+        hwnd = self._hwnd_at(index)
+        if hwnd:
+            self.close_tab(hwnd)
+
+    def _on_context_menu(self, pos):
+        """标签栏右键菜单。"""
+        index = self.tabbar.tabAt(pos)
+        menu = QMenu(self)
+        new_action = menu.addAction("新建标签页")
+        new_action.triggered.connect(lambda: self.new_tab())
+        if index >= 0:
+            close_action = menu.addAction("关闭标签页")
+            close_action.triggered.connect(
+                lambda: self._on_close_requested(index))
+            others_action = menu.addAction("关闭其他标签页")
+            others_action.triggered.connect(
+                lambda: self._close_others(index))
+        menu.exec(self.tabbar.mapToGlobal(pos))
+
+    def _close_others(self, index):
+        """关闭除指定标签外的其他标签。"""
+        keep = self._hwnd_at(index)
+        if not keep:
+            return
+        for hwnd in list(self._windows):
+            if hwnd != keep:
+                self.close_tab(hwnd)
+
+    def _index_of(self, hwnd):
+        """返回窗口句柄对应的标签下标。"""
+        for index in range(self.tabbar.count()):
+            if self._hwnd_at(index) == hwnd:
+                return index
+        return -1
+
+    def _hwnd_at(self, index):
+        """返回指定下标的窗口句柄。"""
+        if index < 0 or index >= self.tabbar.count():
+            return 0
+        try:
+            return int(self.tabbar.tabData(index))
+        except (TypeError, ValueError):
+            return 0
+
+    def showEvent(self, event):
+        """显示后立即对齐窗口。"""
+        super().showEvent(event)
+        self._sync_geometry(raise_top=True)
+        info = self._windows.get(self._active)
+        if info is not None:
+            win32.show_window(info.hwnd, win32.SW_SHOWNOACTIVATE)
+
+    def moveEvent(self, event):
+        """拖动外框时同步移动内容窗口。"""
+        super().moveEvent(event)
+        self._sync_geometry()
+
+    def resizeEvent(self, event):
+        """调整外框大小时同步内容窗口。"""
+        super().resizeEvent(event)
+        self._sync_geometry()
+
+    def changeEvent(self, event):
+        """处理激活、最小化与还原。"""
+        if event.type() == QEvent.Type.WindowStateChange:
+            info = self._windows.get(self._active)
+            if info is not None and win32.is_window(info.hwnd):
+                if self.isMinimized():
+                    self._park(info.hwnd)
+                else:
+                    self._sync_geometry(raise_top=True)
+                    win32.show_window(
+                        info.hwnd, win32.SW_SHOWNOACTIVATE)
+        elif event.type() == QEvent.Type.ActivationChange:
+            if self.isActiveWindow():
+                self._sync_geometry(raise_top=True)
+        super().changeEvent(event)
+
+    def closeEvent(self, event):
+        """关闭外框时一并关闭所有标签窗口。"""
+        self._timer.stop()
+        hwnds = set(self._windows)
+        if not self._detaching:
+            for hwnd in hwnds:
+                if win32.is_window(hwnd):
+                    win32.post_close(hwnd)
+        self._windows.clear()
+        self._manager.on_frame_closed(self, hwnds)
+        event.accept()

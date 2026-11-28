@@ -1,0 +1,188 @@
+"""资源管理器多标签插件的纯逻辑测试。
+
+只覆盖不依赖 Qt 的部分：URL 解析、样式位运算、快捷键映射，
+以及接管快照的序列化，不会创建窗口或改系统状态。
+"""
+
+import os
+import tempfile
+import unittest
+
+from plugins.explorer_tabs import logic, state, win32
+
+
+class DecodeLocationUrlTest(unittest.TestCase):
+    """``LocationURL`` 到本地路径的转换。"""
+
+    def test_drive_path(self):
+        """普通盘符路径去掉开头的斜杠和末尾分隔符。"""
+        self.assertEqual(
+            logic.decode_location_url("file:///C:/Windows/"),
+            "C:\\Windows")
+
+    def test_drive_root(self):
+        """盘符根目录保留反斜杠。"""
+        self.assertEqual(
+            logic.decode_location_url("file:///C:/"), "C:\\")
+
+    def test_unc_path(self):
+        """UNC 路径转成双反斜杠形式。"""
+        self.assertEqual(
+            logic.decode_location_url("file://server/share/folder"),
+            "\\\\server\\share\\folder")
+
+    def test_percent_encoded(self):
+        """URL 编码的中文路径要还原。"""
+        self.assertEqual(
+            logic.decode_location_url(
+                "file:///D:/%E4%B8%AD%E6%96%87/%E6%96%87%E4%BB%B6"),
+            "D:\\中文\\文件")
+
+    def test_virtual_location(self):
+        """虚拟位置不返回路径。"""
+        self.assertIsNone(
+            logic.decode_location_url("shell:MyComputerFolder"))
+        self.assertIsNone(logic.decode_location_url("https://example.com"))
+        self.assertIsNone(logic.decode_location_url(""))
+
+
+class StyleTest(unittest.TestCase):
+    """无边框样式位运算。"""
+
+    def test_borderless_style_strips_caption_and_frame(self):
+        """标题栏、边框和最大化位被清掉，可见位保留。"""
+        original = (
+            logic.WS_CAPTION | logic.WS_THICKFRAME | logic.WS_SYSMENU
+            | logic.WS_MINIMIZEBOX | logic.WS_MAXIMIZEBOX
+            | logic.WS_MAXIMIZE | 0x10000000)
+        result = logic.borderless_style(original)
+        self.assertFalse(result & logic.WS_CAPTION)
+        self.assertFalse(result & logic.WS_THICKFRAME)
+        self.assertFalse(result & logic.WS_MAXIMIZE)
+        self.assertTrue(result & 0x10000000)
+        self.assertTrue(result & logic.WS_CLIPSIBLINGS)
+
+    def test_borderless_exstyle_becomes_tool_window(self):
+        """去掉任务栏按钮位，加上工具窗口位。"""
+        result = logic.borderless_exstyle(logic.WS_EX_APPWINDOW)
+        self.assertFalse(result & logic.WS_EX_APPWINDOW)
+        self.assertTrue(result & logic.WS_EX_TOOLWINDOW)
+
+
+class ClampRectTest(unittest.TestCase):
+    """工作区限制。"""
+
+    def test_rect_inside_work_area_is_unchanged(self):
+        """完全在工作区内的矩形原样返回。"""
+        self.assertEqual(
+            logic.clamp_rect((100, 100, 400, 300), (0, 0, 1920, 1080)),
+            (100, 100, 400, 300))
+
+    def test_rect_is_moved_back_inside(self):
+        """超出右下角的矩形被推回工作区。"""
+        self.assertEqual(
+            logic.clamp_rect((1800, 1000, 400, 300), (0, 0, 1920, 1080)),
+            (1520, 780, 400, 300))
+
+    def test_rect_larger_than_work_area_is_shrunk(self):
+        """比工作区还大的矩形先缩小。"""
+        self.assertEqual(
+            logic.clamp_rect((0, 0, 3000, 2000), (0, 0, 1920, 1080)),
+            (0, 0, 1920, 1080))
+
+
+class ShortcutTest(unittest.TestCase):
+    """快捷键映射。"""
+
+    def test_new_and_close_tab(self):
+        """Ctrl+T / Ctrl+W 对应新建和关闭。"""
+        self.assertEqual(
+            logic.map_shortcut(0x54, True, False, False), "new_tab")
+        self.assertEqual(
+            logic.map_shortcut(0x57, True, False, False), "close_tab")
+
+    def test_tab_switch(self):
+        """Ctrl+Tab 向后，Ctrl+Shift+Tab 向前。"""
+        self.assertEqual(
+            logic.map_shortcut(0x09, True, False, False), "next_tab")
+        self.assertEqual(
+            logic.map_shortcut(0x09, True, False, True), "prev_tab")
+
+    def test_number_selection(self):
+        """Ctrl+1..8 选中对应标签，Ctrl+9 选中最后一个。"""
+        self.assertEqual(
+            logic.map_shortcut(0x31, True, False, False), "select_1")
+        self.assertEqual(
+            logic.map_shortcut(0x38, True, False, False), "select_8")
+        self.assertEqual(
+            logic.map_shortcut(0x39, True, False, False), "select_last")
+
+    def test_other_combinations_are_ignored(self):
+        """没有 Ctrl、带 Alt 或无关按键一律放行。"""
+        self.assertIsNone(logic.map_shortcut(0x54, False, False, False))
+        self.assertIsNone(logic.map_shortcut(0x54, True, True, False))
+        self.assertIsNone(logic.map_shortcut(0x41, True, False, False))
+
+
+class SnapshotSerializationTest(unittest.TestCase):
+    """接管快照的字典往返，用于崩溃后修复窗口。"""
+
+    def _snapshot(self):
+        return win32.WindowSnapshot(
+            hwnd=0x1234, style=0x00CF0000, exstyle=0x00000100,
+            owner=0, rect=(10, 20, 800, 600), was_zoomed=False)
+
+    def test_roundtrip(self):
+        """``to_dict`` 的结果能被 ``from_dict`` 原样还原。"""
+        snap = self._snapshot()
+        self.assertEqual(
+            win32.WindowSnapshot.from_dict(snap.to_dict()), snap)
+
+    def test_invalid_dict_returns_none(self):
+        """字段缺失或长度不对时不抛异常，返回 ``None``。"""
+        self.assertIsNone(win32.WindowSnapshot.from_dict({}))
+        self.assertIsNone(win32.WindowSnapshot.from_dict({
+            "hwnd": 1, "style": 1, "exstyle": 1, "rect": [1, 2],
+        }))
+
+
+class StateFileTest(unittest.TestCase):
+    """状态文件的读写、损坏容错与清理。"""
+
+    def test_missing_file_loads_empty(self):
+        """文件不存在时返回空列表，不抛异常。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(state.load(state.state_path(tmp)), [])
+
+    def test_save_and_load_roundtrip(self):
+        """写入后能按原样读回，清理后重新变为空。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = state.state_path(tmp)
+            snap = win32.WindowSnapshot(
+                hwnd=0x4321, style=0x00CF0000, exstyle=0,
+                owner=0, rect=(1, 2, 300, 200), was_zoomed=True)
+            self.assertTrue(state.save(path, [snap]))
+            items = state.load(path)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(
+                win32.WindowSnapshot.from_dict(items[0]), snap)
+            self.assertTrue(state.clear(path))
+            self.assertEqual(state.load(path), [])
+
+    def test_corrupt_file_loads_empty(self):
+        """内容不是合法 JSON 时返回空列表。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = state.state_path(tmp)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("not json")
+            self.assertEqual(state.load(path), [])
+
+    def test_unwritable_path_returns_false(self):
+        """目录不存在时保存失败但只返回 ``False``。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "missing", "state.json")
+            self.assertFalse(state.save(path, []))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -33,6 +33,13 @@ _CONFIG = {
             "enabled": True,
             "power_off_on_shutdown": False,
         },
+        "explorer_tabs": {
+            "enabled": True,
+            "adopt_existing": True,
+            "shortcuts": True,
+            "middle_click_close": True,
+            "theme": "auto",
+        },
     },
 }
 
