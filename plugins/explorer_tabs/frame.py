@@ -136,6 +136,19 @@ class TabsFrame(QWidget):
         root.addWidget(self.content, 1)
         self.setStyleSheet(
             theme.stylesheet(self._config.get("theme", "auto")))
+        # 系统字体放大后标签会变高；行高写死 38 会把标签底部裁掉，所以
+        # 按标签栏实际需要的高度撑开，并把结果留给 place_around 用。
+        # 空标签栏的 sizeHint 高度是 0，临时加一个空标签量出带样式和
+        # 当前字体的真实标签高度，再移除。
+        self.tabbar.ensurePolished()
+        self.tabbar.addTab("")
+        row_height = max(
+            self.TAB_ROW_HEIGHT,
+            self.tabbar.sizeHint().height()
+            + row_layout.contentsMargins().top())
+        self.tabbar.removeTab(0)
+        row.setFixedHeight(row_height)
+        self._row_height = row_height
 
         self.tabbar.tab_left_clicked.connect(self._on_tab_clicked)
         self.tabbar.tabCloseRequested.connect(self._on_close_requested)
@@ -214,7 +227,7 @@ class TabsFrame(QWidget):
         """
         hwnd = int(self.winId())
         scale = dpi / 96.0
-        tab_height = int(round(self.TAB_ROW_HEIGHT * scale))
+        tab_height = int(round(self._row_height * scale))
         client = (
             rect[0], rect[1] - tab_height,
             rect[2], rect[3] + tab_height,
@@ -332,11 +345,26 @@ class TabsFrame(QWidget):
         index = self._index_of(hwnd)
         if index >= 0 and self.tabbar.currentIndex() != index:
             self.tabbar.setCurrentIndex(index)
+        # 几何按「无标题栏」计算；窗口如果被资源管理器重新加回标题栏，
+        # 内容会整体下移一个标题行，看起来和地址栏重叠。
+        self._ensure_borderless(hwnd)
         self._sync_geometry(raise_top=True)
         if focus:
             win32.focus_child(hwnd)
             self._manager.touch_frame(self)
         self._update_frame_title()
+
+    @staticmethod
+    def _ensure_borderless(hwnd):
+        """确保窗口没有标题栏，几何计算才能按无边框进行。"""
+        if not win32.is_window(hwnd):
+            return
+        if not win32.get_style(hwnd) & win32.WS_CAPTION:
+            return
+        try:
+            win32.apply_borderless_style(hwnd)
+        except Exception:
+            pass
 
     def _park(self, hwnd):
         """把暂时不显示的标签窗口移到内容区之外。
@@ -401,12 +429,13 @@ class TabsFrame(QWidget):
                 self._update_frame_title()
 
         self._ticks += 1
-        if self._ticks % 5 == 0:
-            info = self._windows.get(self._active)
-            if info is not None:
+        info = self._windows.get(self._active)
+        if info is not None:
+            if self._ticks % 5 == 0:
                 self._refresh_meta(info)
-                if win32.get_style(info.hwnd) & win32.WS_CAPTION:
-                    win32.apply_borderless_style(info.hwnd)
+            # 每次 tick 都检查一次标题栏样式：读取样式很便宜，但一旦窗口
+            # 被加回 WS_CAPTION，几何就会整体错位一个标题行。
+            self._ensure_borderless(info.hwnd)
         if win32.get_foreground_window() == int(self.winId()):
             self._manager.touch_frame(self)
         self._sync_geometry()

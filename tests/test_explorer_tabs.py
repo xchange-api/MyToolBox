@@ -69,6 +69,22 @@ class StyleTest(unittest.TestCase):
         self.assertTrue(result & logic.WS_EX_TOOLWINDOW)
 
 
+class TitleBandTest(unittest.TestCase):
+    """资源管理器自绘标题/工具栏行的高度。"""
+
+    def test_combines_caption_frame_and_padding(self):
+        """96 DPI 下标题 23 + 边框 4 + 内边距 4 = 31。"""
+        self.assertEqual(logic.title_band(23, 4, 4), 31)
+
+    def test_scales_with_dpi(self):
+        """高 DPI 下三项一起变大。"""
+        self.assertEqual(logic.title_band(34, 5, 6), 45)
+
+    def test_never_returns_zero(self):
+        """取不到度量时至少返回 1 像素。"""
+        self.assertEqual(logic.title_band(0, 0, 0), 1)
+
+
 class ClampRectTest(unittest.TestCase):
     """工作区限制。"""
 

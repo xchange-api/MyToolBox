@@ -88,6 +88,24 @@ def decode_location_url(url):
     return path or None
 
 
+def title_band(caption, frame, padded):
+    """组合出资源管理器自绘标题/工具栏行的高度。
+
+    去掉标题栏后，资源管理器会把「快速访问工具栏 + 窗口标题」画在客户区
+    顶部，高度等于原来的非客户区上边距：标题高度 + 可调边框 + 内边距。
+    只取 ``SM_CYCAPTION`` 会少算边框，残留一条几像素高的横条。
+
+    Args:
+        caption: ``SM_CYCAPTION``。
+        frame: ``SM_CYSIZEFRAME``。
+        padded: ``SM_CXPADDEDBORDER``。
+
+    Returns:
+        至少 1 像素的行高。
+    """
+    return max(1, int(caption) + int(frame) + int(padded))
+
+
 def clamp_rect(rect, work_area):
     """把矩形限制在可用工作区内。
 

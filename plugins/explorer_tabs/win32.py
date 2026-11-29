@@ -50,8 +50,11 @@ MONITOR_DEFAULTTONEAREST = 2
 WM_CLOSE = 0x0010
 DWMWA_CLOAKED = 14
 SM_CYCAPTION = 4
+SM_CYSIZEFRAME = 32
+SM_CXPADDEDBORDER = 92
 WS_CHILD = 0x40000000
 WS_POPUP = 0x80000000
+WS_THICKFRAME = logic.WS_THICKFRAME
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 WinEventProc = ctypes.WINFUNCTYPE(
@@ -160,6 +163,14 @@ try:
     _get_dpi_for_window.restype = wintypes.UINT
 except AttributeError:  # pragma: no cover - 仅旧系统会走到
     _get_dpi_for_window = None
+
+user32.AdjustWindowRectEx.argtypes = [
+    ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL,
+    wintypes.DWORD,
+]
+user32.AdjustWindowRectEx.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
 
 try:
     _adjust_for_dpi = user32.AdjustWindowRectExForDpi
@@ -356,14 +367,37 @@ def caption_height(dpi):
     去掉标题栏后，资源管理器会把快速访问工具栏和窗口标题画在客户区
     顶部；接管时整行挪到外框之外，所以需要这个高度。
 
+    这一行的高度等于原窗口的非客户区上边距，即
+    ``SM_CYCAPTION + SM_CYSIZEFRAME + SM_CXPADDEDBORDER``。只取
+    ``SM_CYCAPTION`` 会少算边框，残留一条 8px 左右的横条（在地址栏
+    上方看起来像多出一层界面）。这里直接用
+    ``AdjustWindowRectExForDpi`` 换算，和 ``adjust_client_rect`` 保持
+    同一套取整规则。
+
     Args:
         dpi: 目标显示器 DPI。
 
     Returns:
         标题行高度（物理像素）。
     """
+    dpi = int(dpi or 96)
+    rect = wintypes.RECT(0, 0, 0, 0)
+    style = WS_CAPTION | WS_THICKFRAME
     try:
-        return int(user32.GetSystemMetricsForDpi(SM_CYCAPTION, int(dpi or 96))) or 23
+        if _adjust_for_dpi is not None:
+            ok = _adjust_for_dpi(ctypes.byref(rect), style, False, 0, dpi)
+        else:  # pragma: no cover - 仅旧系统会走到
+            ok = user32.AdjustWindowRectEx(
+                ctypes.byref(rect), style, False, 0)
+        if ok:
+            return max(1, -int(rect.top))
+    except Exception:
+        pass
+    try:  # pragma: no cover - 换算失败时的兜底
+        return logic.title_band(
+            user32.GetSystemMetrics(SM_CYCAPTION),
+            user32.GetSystemMetrics(SM_CYSIZEFRAME),
+            user32.GetSystemMetrics(SM_CXPADDEDBORDER))
     except Exception:
         return 23
 
@@ -478,9 +512,17 @@ def embed_child(hwnd, parent_hwnd):
         parent_hwnd: 标签外框内容区的窗口句柄。
     """
     style = get_style(hwnd)
+    exstyle = get_exstyle(hwnd)
     set_style(hwnd, (logic.borderless_style(style) & ~WS_POPUP) | WS_CHILD)
-    set_exstyle(hwnd, logic.borderless_exstyle(get_exstyle(hwnd)))
+    set_exstyle(hwnd, logic.borderless_exstyle(exstyle))
     user32.SetParent(hwnd, parent_hwnd)
+    # SetParent 返回 NULL 既可能是「原来没有父窗口」也可能是失败，
+    # 用 GetParent 确认；失败时必须还原样式，否则窗口会留在顶层和
+    # 外框重叠，看起来像两个资源管理器叠在一起。
+    if get_parent(hwnd) != int(parent_hwnd):
+        set_style(hwnd, style)
+        set_exstyle(hwnd, exstyle)
+        raise RuntimeError("无法把资源管理器窗口挂到标签外框")
 
 
 def detach_child(hwnd):
