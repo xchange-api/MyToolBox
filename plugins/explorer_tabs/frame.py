@@ -27,6 +27,7 @@ class ExplorerTabBar(QTabBar):
 
     empty_double_clicked = Signal()
     tab_middle_clicked = Signal(int)
+    tab_left_clicked = Signal(int)
 
     def mouseDoubleClickEvent(self, event):
         """双击标签栏空白处时请求新建标签页。"""
@@ -35,6 +36,14 @@ class ExplorerTabBar(QTabBar):
             self.empty_double_clicked.emit()
             return
         super().mouseDoubleClickEvent(event)
+
+    def mousePressEvent(self, event):
+        """只把左键点击当作切换标签；右键只弹菜单，不切走当前标签。"""
+        if event.button() == Qt.MouseButton.LeftButton:
+            index = self.tabAt(event.position().toPoint())
+            if index >= 0:
+                self.tab_left_clicked.emit(index)
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
         """中键点击标签时请求关闭。"""
@@ -128,7 +137,7 @@ class TabsFrame(QWidget):
         self.setStyleSheet(
             theme.stylesheet(self._config.get("theme", "auto")))
 
-        self.tabbar.tabBarClicked.connect(self._on_tab_clicked)
+        self.tabbar.tab_left_clicked.connect(self._on_tab_clicked)
         self.tabbar.tabCloseRequested.connect(self._on_close_requested)
         self.tabbar.empty_double_clicked.connect(
             lambda: self.new_tab())
