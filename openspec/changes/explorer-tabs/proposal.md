@@ -6,7 +6,7 @@ MyToolBox 需要一个"不注入、可随时还原"的多标签能力：把原�
 
 ## What Changes
 
-- 新增 `explorer_tabs` 插件：自建 Qt 标签外框，把原生 `CabinetWClass` 窗口改成无边框、无标题栏后贴进内容区
+- 新增 `explorer_tabs` 插件：自建 Qt 标签外框，把原生 `CabinetWClass` 窗口去掉标题栏后用 `SetParent` 挂进内容区（子窗口超出父窗口客户区的部分被系统裁掉）
 - 每个标签仍然是一个独立的 `explorer.exe` 窗口，不使用 reparent、不注入 DLL
 - 标签操作：`Ctrl+T` 新建、`Ctrl+W` 关闭、`Ctrl+Tab` / `Ctrl+Shift+Tab` 循环、`Ctrl+1..8` 定位、`Ctrl+9` 最后一个；鼠标支持点击切换、中键关闭、双击标签栏空白新建、右键菜单
 - 非活动标签不隐藏，而是挪到屏幕外：`SW_HIDE` 会让资源管理器功能区停止绘制，切回来只剩一片白

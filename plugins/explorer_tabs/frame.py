@@ -187,6 +187,8 @@ class TabsFrame(QWidget):
         info = self._windows.pop(hwnd, None)
         if info is None:
             return None
+        # 先摘成顶层窗口，否则外框关闭时会连同子窗口一起销毁
+        win32.detach_child(hwnd)
         index = self._index_of(hwnd)
         if index >= 0:
             self.tabbar.removeTab(index)
@@ -245,6 +247,8 @@ class TabsFrame(QWidget):
         index = self.tabbar.addTab(icon, title)
         self.tabbar.setTabData(index, hwnd)
         self.tabbar.setTabToolTip(index, path or title)
+        # 挂进内容区，让外框自然裁剪掉资源管理器自己画的标题/工具栏行
+        win32.embed_child(hwnd, int(self.content.winId()))
         if activate or not self._active:
             self._activate(hwnd, focus=focus)
 
@@ -329,49 +333,45 @@ class TabsFrame(QWidget):
         if index >= 0 and self.tabbar.currentIndex() != index:
             self.tabbar.setCurrentIndex(index)
         self._sync_geometry(raise_top=True)
-        win32.show_window(
-            hwnd, win32.SW_SHOW if focus else win32.SW_SHOWNOACTIVATE)
         if focus:
-            win32.set_foreground(hwnd)
+            win32.focus_child(hwnd)
             self._manager.touch_frame(self)
         self._update_frame_title()
 
     def _park(self, hwnd):
-        """把暂时不显示的标签窗口挪到屏幕外。
+        """把暂时不显示的标签窗口移到内容区之外。
 
-        不能用 ``SW_HIDE``：资源管理器被隐藏后再次显示时，功能区标题行
-        会停止绘制，切换标签后只剩一片空白。挪到屏幕外不会触发这个
-        问题，窗口也始终处于「已显示」状态。
+        子窗口超出父窗口客户区的部分会被系统裁掉，所以只要把它挪到内容区
+        上方很远的位置即可；不要用 ``SW_HIDE``（会让功能区停止绘制）。
 
         Args:
             hwnd: 要挪走的资源管理器窗口。
         """
-        rect = win32.get_window_rect(hwnd)
-        if rect is None:
-            return
-        win32.set_window_pos(
-            hwnd, (self.PARKED_X, self.PARKED_Y, rect[2], rect[3]))
+        size = win32.get_client_rect(hwnd) or (800, 600)
+        win32.move_child(hwnd, (0, self.PARKED_Y, size[0], size[1]))
 
     def _sync_geometry(self, raise_top=False):
-        """让当前标签的窗口贴住内容区。"""
+        """让当前标签的窗口贴住内容区，并让标题行露出内容区之外。"""
         if not self.isVisible() or self.isMinimized():
             return
         info = self._windows.get(self._active)
         if info is None or not win32.is_window(info.hwnd):
             return
-        rect = self._content_rect()
-        if rect is None:
+        content = int(self.content.winId())
+        client = win32.get_client_rect(content)
+        origin = win32.get_client_screen_rect(content)
+        if not client or not origin:
             return
+        title = win32.caption_height(win32.get_dpi_for_window(content))
+        expected = (
+            origin[0], origin[1] - title,
+            client[0], client[1] + title,
+        )
         if raise_top:
-            # 先把内容窗口置顶，再把外框插到它正下方：两者都压在其他程序
-            # 前面，且内容窗口始终盖住外框的内容区
-            win32.raise_window(info.hwnd)
-            win32.place_below(int(self.winId()), info.hwnd)
-        if win32.get_window_rect(info.hwnd) != rect or raise_top:
-            win32.move_window(
-                info.hwnd, rect, show=True, raise_top=raise_top)
-        elif win32.is_iconic(info.hwnd):
-            win32.show_window(info.hwnd, win32.SW_RESTORE)
+            win32.raise_window(int(self.winId()))
+        if win32.get_window_rect(info.hwnd) != expected:
+            win32.move_child(
+                info.hwnd, (0, -title, client[0], client[1] + title))
 
     def _content_rect(self):
         """返回内容区在屏幕上的矩形（物理像素）。"""
@@ -407,32 +407,9 @@ class TabsFrame(QWidget):
                 self._refresh_meta(info)
                 if win32.get_style(info.hwnd) & win32.WS_CAPTION:
                     win32.apply_borderless_style(info.hwnd)
-        # 正在使用资源管理器内容区（或点到了标签栏）时，如果标签栏被别的
-        # 程序盖住（比如从别的窗口 Alt+Tab 回来、或最小化后还原），就把
-        # 外框和内容窗口一起抬回最前
-        covered = False
-        foreground = win32.get_foreground_window()
-        if info is not None and foreground in (info.hwnd, int(self.winId())):
+        if win32.get_foreground_window() == int(self.winId()):
             self._manager.touch_frame(self)
-            rect = self._content_rect()
-            if rect is not None:
-                covered = self._frame_covered(rect)
-        self._sync_geometry(raise_top=covered)
-
-    def _frame_covered(self, content_rect):
-        """判断标签栏位置是否被其他窗口遮住。
-
-        Args:
-            content_rect: 当前内容区矩形（物理像素）。
-
-        Returns:
-            标签栏中间点最上层窗口不是本外框时返回 ``True``。
-        """
-        point = (content_rect[0] + 60, content_rect[1] - 10)
-        top = win32.window_from_point(*point)
-        if not top:
-            return False
-        return win32.get_root(top) != int(self.winId())
+        self._sync_geometry()
 
     def _refresh_meta(self, info):
         """刷新当前标签的路径、图标和提示。"""
@@ -551,9 +528,6 @@ class TabsFrame(QWidget):
         """显示后立即对齐窗口。"""
         super().showEvent(event)
         self._sync_geometry(raise_top=True)
-        info = self._windows.get(self._active)
-        if info is not None:
-            win32.show_window(info.hwnd, win32.SW_SHOWNOACTIVATE)
 
     def moveEvent(self, event):
         """拖动外框时同步移动内容窗口。"""
@@ -571,11 +545,10 @@ class TabsFrame(QWidget):
             info = self._windows.get(self._active)
             if info is not None and win32.is_window(info.hwnd):
                 if self.isMinimized():
-                    self._park(info.hwnd)
+                    # 子窗口会随父窗口一起被裁掉/隐藏，不需要额外处理
+                    pass
                 else:
                     self._sync_geometry(raise_top=True)
-                    win32.show_window(
-                        info.hwnd, win32.SW_SHOWNOACTIVATE)
         elif event.type() == QEvent.Type.ActivationChange:
             if self.isActiveWindow():
                 self._manager.touch_frame(self)

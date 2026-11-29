@@ -44,10 +44,14 @@ SWP_NOOWNERZORDER = 0x0200
 
 HWND_TOP = 0
 GW_OWNER = 4
+GW_HWNDPREV = 3
 GA_ROOT = 2
 MONITOR_DEFAULTTONEAREST = 2
 WM_CLOSE = 0x0010
 DWMWA_CLOAKED = 14
+SM_CYCAPTION = 4
+WS_CHILD = 0x40000000
+WS_POPUP = 0x80000000
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 WinEventProc = ctypes.WINFUNCTYPE(
@@ -105,6 +109,12 @@ user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BO
 user32.AttachThreadInput.restype = wintypes.BOOL
 user32.BringWindowToTop.argtypes = [wintypes.HWND]
 user32.BringWindowToTop.restype = wintypes.BOOL
+user32.SetParent.argtypes = [wintypes.HWND, wintypes.HWND]
+user32.SetParent.restype = wintypes.HWND
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+user32.SetFocus.argtypes = [wintypes.HWND]
+user32.SetFocus.restype = wintypes.HWND
 user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.MonitorFromWindow.restype = wintypes.HANDLE
 user32.MonitorFromRect.argtypes = [
@@ -329,6 +339,48 @@ def get_client_rect(hwnd):
     return rect.right - rect.left, rect.bottom - rect.top
 
 
+def get_client_screen_rect(hwnd):
+    """返回客户区在屏幕上的矩形 ``(x, y, width, height)``。"""
+    origin = wintypes.POINT(0, 0)
+    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        return None
+    size = get_client_rect(hwnd)
+    if size is None or size[0] <= 0 or size[1] <= 0:
+        return None
+    return origin.x, origin.y, size[0], size[1]
+
+
+def caption_height(dpi):
+    """返回该 DPI 下资源管理器标题/工具栏行的高度。
+
+    去掉标题栏后，资源管理器会把快速访问工具栏和窗口标题画在客户区
+    顶部；接管时整行挪到外框之外，所以需要这个高度。
+
+    Args:
+        dpi: 目标显示器 DPI。
+
+    Returns:
+        标题行高度（物理像素）。
+    """
+    try:
+        return int(user32.GetSystemMetricsForDpi(SM_CYCAPTION, int(dpi or 96))) or 23
+    except Exception:
+        return 23
+
+
+def get_visible_client_rect(hwnd):
+    """返回客户区去掉顶部标题行后的可见矩形。
+
+    Returns:
+        ``(x, y, width, height)``；取不到时返回 ``None``。
+    """
+    rect = get_client_screen_rect(hwnd)
+    if rect is None:
+        return None
+    title = caption_height(get_dpi_for_window(hwnd))
+    return (rect[0], rect[1] + title, rect[2], max(1, rect[3] - title))
+
+
 def get_dpi_for_window(hwnd):
     """返回窗口所在显示器的 DPI，取不到时按 96 处理。"""
     if _get_dpi_for_window is None:
@@ -407,6 +459,75 @@ def set_window_pos(hwnd, rect):
     user32.SetWindowPos(
         hwnd, None, x, y, width, height,
         SWP_NOZORDER | SWP_NOACTIVATE)
+
+
+def get_parent(hwnd):
+    """返回父窗口句柄（顶层窗口返回 0）。"""
+    return int(user32.GetParent(hwnd) or 0)
+
+
+def embed_child(hwnd, parent_hwnd):
+    """把资源管理器窗口挂成标签内容区的子窗口。
+
+    子窗口超出父窗口客户区的部分会被系统直接裁掉，因此把整个窗口往上
+    挪一个标题行的高度后，多出来的「快速访问工具栏 + 窗口标题」就落在
+    标签栏后面，不会出现在内容区里。
+
+    Args:
+        hwnd: 资源管理器窗口。
+        parent_hwnd: 标签外框内容区的窗口句柄。
+    """
+    style = get_style(hwnd)
+    set_style(hwnd, (logic.borderless_style(style) & ~WS_POPUP) | WS_CHILD)
+    set_exstyle(hwnd, logic.borderless_exstyle(get_exstyle(hwnd)))
+    user32.SetParent(hwnd, parent_hwnd)
+
+
+def detach_child(hwnd):
+    """把子窗口恢复成顶层窗口，用于还原或拆分标签。"""
+    if not get_parent(hwnd):
+        return
+    rect = get_window_rect(hwnd)
+    style = get_style(hwnd)
+    set_style(hwnd, (style & ~WS_CHILD) | WS_POPUP)
+    user32.SetParent(hwnd, None)
+    if rect:
+        user32.SetWindowPos(
+            hwnd, None, rect[0], rect[1], rect[2], rect[3],
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+
+
+def move_child(hwnd, rect):
+    """按父窗口客户区坐标摆放子窗口。"""
+    x, y, width, height = rect
+    user32.SetWindowPos(
+        hwnd, None, x, y, width, height,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+
+
+def focus_child(hwnd):
+    """把键盘焦点交给子窗口。
+
+    子窗口属于另一个进程，必须临时附加到它的线程才能 ``SetFocus``。
+
+    Args:
+        hwnd: 资源管理器子窗口。
+    """
+    root = get_root(hwnd)
+    if root:
+        set_foreground(root)
+    thread = user32.GetWindowThreadProcessId(hwnd, None)
+    current = kernel32.GetCurrentThreadId()
+    if not thread or thread == current:
+        return
+    if not user32.AttachThreadInput(current, thread, True):
+        return
+    try:
+        user32.SetFocus(hwnd)
+    except Exception:
+        pass
+    finally:
+        user32.AttachThreadInput(current, thread, False)
 
 
 def move_window(hwnd, rect, show=True, raise_top=False):
@@ -634,22 +755,28 @@ def restore_window(snap, client_rect=None):
 
     Args:
         snap: 接管时记录的 ``WindowSnapshot``。
-        client_rect: 期望的客户区屏幕矩形；为空时用接管时的位置。
+        client_rect: 期望的客户区屏幕矩形；为空时用接管时的窗口位置。
             传入当前内容区矩形可以让窗口停在用户看到的位置。
     """
     if not is_window(snap.hwnd):
         return
+    detach_child(snap.hwnd)
     set_style(snap.hwnd, snap.style & ~logic.WS_MAXIMIZE)
     set_exstyle(snap.hwnd, snap.exstyle)
-    target = client_rect or snap.rect
-    dpi = get_dpi_for_window(snap.hwnd)
-    outer = adjust_client_rect(
-        target, snap.style & ~logic.WS_MAXIMIZE, snap.exstyle, dpi)
+    if client_rect is None:
+        target = snap.rect
+    else:
+        dpi = get_dpi_for_window(snap.hwnd)
+        target = adjust_client_rect(
+            client_rect, snap.style & ~logic.WS_MAXIMIZE,
+            snap.exstyle, dpi)
     user32.SetWindowPos(
-        snap.hwnd, None, outer[0], outer[1], outer[2], outer[3],
+        snap.hwnd, None, target[0], target[1], target[2], target[3],
         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW)
     if snap.was_zoomed:
         user32.ShowWindow(snap.hwnd, SW_SHOWMAXIMIZED)
+    else:
+        user32.ShowWindow(snap.hwnd, SW_SHOWNOACTIVATE)
 
 
 def open_explorer_window(target):

@@ -304,7 +304,7 @@ class ExplorerTabsManager(QObject):
         info = frame.take_tab(hwnd)
         if info is None:
             return
-        rect = win32.get_window_rect(hwnd) or info.snapshot.rect
+        rect = win32.get_visible_client_rect(hwnd) or info.snapshot.rect
         dpi = win32.get_dpi_for_window(hwnd)
         new_frame = TabsFrame(self, self._config)
         new_frame.show()
@@ -430,7 +430,7 @@ class ExplorerTabsManager(QObject):
         try:
             snap = self._with_original(hwnd, win32.snapshot(hwnd))
             win32.make_borderless(snap)
-            rect = win32.get_window_rect(hwnd) or snap.rect
+            rect = win32.get_visible_client_rect(hwnd) or snap.rect
             dpi = win32.get_dpi_for_window(hwnd)
             pending = self._pop_pending()
             frame = pending.frame if pending is not None else None

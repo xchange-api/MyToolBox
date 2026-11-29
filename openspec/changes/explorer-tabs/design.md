@@ -32,11 +32,11 @@ Windows 10 的资源管理器窗口类是 `CabinetWClass`，每个文件夹窗�
 
 | 决策 | 选项 | 选择 |
 |------|------|------|
-| 接管方式 | 注入 DLL / `SetParent` / 无边框顶层窗口 + 自建外框 | **无边框顶层窗口 + 自建外框** — 不进入 explorer 进程，兼容性和可恢复性最好 |
+| 接管方式 | 注入 DLL / `SetParent` / 无边框顶层窗口 | **`SetParent` 挂到外框内容区** — 不进入 explorer 进程，又能利用父窗口裁剪掉资源管理器自己画的标题/工具栏行 |
 | 外框实现 | 原生 Win32 自绘 / Qt Widgets | **Qt Widgets** — 复用宿主的 PySide6，标签栏、主题、菜单都是现成的 |
 | 窗口发现 | 仅 WinEvent / 仅轮询 / 两者结合 | **WinEvent + 600 ms 轮询兜底** — 新窗口出现得快，轮询防漏 |
-| 非活动标签 | `SW_HIDE` / 移到屏幕外 / 全部堆叠 | **移到屏幕外 (-32000, -32000)** — `SW_HIDE` 会让功能区停止绘制，堆叠则难以处理最小化 |
-| 外框层级 | 设 owner / 反复 `HWND_TOP` / 相对插入 | **`SetWindowPos(frame, content)` 插到内容窗口正下方** — owner 会在宿主崩溃时连带销毁窗口，两次 `HWND_TOP` 会被系统调回原层级 |
+| 非活动标签 | `SW_HIDE` / 移到屏幕外 / 移出父客户区 | **移出父窗口客户区** — 子窗口超出父客户区的部分会被系统裁掉，不需要隐藏，也不会破坏功能区绘制 |
+| 外框层级 | 设 owner / 反复 `HWND_TOP` / 相对插入 | **不需要额外处理** — 内容窗口在父窗口内部，点击内容会自然激活外框 |
 | 快捷键 | `RegisterHotKey` / `WH_KEYBOARD_LL` | **低级键盘钩子**，仅当前台属于本插件时处理 — 组合键不需要独占，也能覆盖 Ctrl+Tab |
 | 新建标签 | 直接复用当前窗口导航 / 新开窗口后接管 | **`explorer.exe /n,"<path>"` 新开窗口再接管** — 保留每个标签自己的历史记录 |
 | 分组策略 | 所有窗口合成一组 / 一个新窗口一组 | **默认并入最近使用的标签组**；右键标签可拆分，`group_mode: separate` 可回到一窗口一组 |
@@ -53,26 +53,29 @@ EVENT_OBJECT_SHOW（或 600ms 轮询）
 is_candidate: CabinetWClass + 可见 + 非 WS_CHILD + 无 WS_EX_TOOLWINDOW
               + 无 owner + 未被 DWM cloak + 有标题 + 属于 explorer.exe
   ↓
-snapshot: 记录 style / exstyle / owner / rect / was_zoomed
+snapshot: 记录 style / exstyle / owner / window rect / was_zoomed
           （若状态文件里有同一 hwnd 的原始样式，以文件里的为准）
   ↓
 去掉 WS_CAPTION / WS_THICKFRAME / WS_SYSMENU / WS_MINIMIZEBOX /
      WS_MAXIMIZEBOX / WS_MAXIMIZE，补 WS_CLIPSIBLINGS
 扩展样式去掉 WS_EX_APPWINDOW，补 WS_EX_TOOLWINDOW
   ↓
-有待建标签请求 → 加进对应外框；否则新建外框，place_around(rect, dpi)
+SetParent(hwnd, 内容区) + 补 WS_CHILD，挂成子窗口
+  ↓
+放在 (0, -标题行高度)，高度 = 内容区高度 + 标题行高度：
+多出来的「快速访问工具栏 + 窗口标题」正好被父窗口裁掉
 ```
 
-`WS_EX_TOOLWINDOW` 让被接管的窗口不出现在任务栏和 Alt+Tab，每个标签组在任务栏里只占一个按钮（即外框）。
+`WS_EX_TOOLWINDOW` 让内容窗口不出现在任务栏和 Alt+Tab；挂成子窗口后，每个标签组在任务栏里只占一个按钮（即外框）。
 
 ### 几何计算
 
 所有位置都用物理像素，避免 Qt 逻辑像素和 Win32 混用：
 
-- 内容区矩形：`content` 控件（`WA_NativeWindow`）的 `GetWindowRect` 屏幕坐标
-- 外框客户区 = 内容区向上扩 `38 * dpi/96` 像素（标签栏高度）
+- 外框客户区 = 资源管理器可见内容（客户区去掉标题行）向上扩 `38 * dpi/96` 像素（标签栏高度）
 - 外框窗口矩形 = `AdjustWindowRectExForDpi` 换算 + 限制在 `MonitorFromRect` 的工作区内
-- 内容窗口按内容区矩形原样 `SetWindowPos`，因此功能区、地址栏的像素位置与原生完全一致
+- 子窗口相对内容区客户区摆放为 `(0, -标题行高度, 宽, 高 + 标题行高度)`，标题行高度取 `GetSystemMetricsForDpi(SM_CYCAPTION)`
+- 因此功能区、地址栏、文件列表的像素位置与原生完全一致
 
 ### 快捷键处理
 
@@ -85,16 +88,17 @@ map_shortcut(vk) → new_tab / close_tab / next_tab / prev_tab / select_N
 吞掉按键，并通过 app.schedule_ui 投递到 GUI 线程执行
 ```
 
-前台判断放在吞键之前，因此浏览器、编辑器里的 `Ctrl+W`、`Ctrl+Tab` 完全不受影响。
+前台判断放在吞键之前，因此浏览器、编辑器里的 `Ctrl+W`、`Ctrl+Tab` 完全不受影响。点击子窗口时前台窗口就是外框（子窗口的根窗口），所以快捷键同样生效。
 
-### 层级与遮挡
+### 子窗口挂载
 
-内容窗口和标签外框是两个独立的顶层窗口，必须保证"内容在上、外框紧随其下"：
+标签内容区是一个原生 Qt 子窗口，资源管理器窗口用 `SetParent` 挂到它下面：
 
-1. `SetWindowPos(content, HWND_TOP, ...)`
-2. `SetWindowPos(frame, content, ...)`（以内容窗口为参照插入到它下面）
-
-每 400 ms 的定时器会检查标签栏中间点的 `WindowFromPoint`：如果最上层窗口的根不是外框（被别的程序盖住，或最小化还原后层级丢了），就重新执行上面两步。检查失败时才动作，避免持续重排层级。
+- 子窗口超出父窗口客户区的部分会被系统直接裁剪，所以把整个窗口上移一个标题行高度，多出来的那一行就不会出现在内容区里
+- 非活动标签挪到父客户区之外（y = -32000）即可，不需要 `SW_HIDE`，也就不会触发"隐藏后功能区停止绘制"的问题
+- 最小化外框时子窗口随父窗口一起隐藏，不需要额外处理
+- 拆分标签时先把子窗口 `SetParent(NULL)` 并恢复成顶层窗口，再挂到新外框，位置保持不变
+- 还原窗口时同样先摘出父窗口，否则外框销毁会连带销毁子窗口
 
 ### 新窗口的分组与拆分
 
@@ -118,12 +122,11 @@ map_shortcut(vk) → new_tab / close_tab / next_tab / prev_tab / select_N
 
 | 风险 | 缓解措施 |
 |------|----------|
-| `SW_HIDE` 后资源管理器功能区停止绘制，切回标签一片空白 | 非活动标签改为移到屏幕外，窗口始终保持"已显示"状态（已实测验证） |
-| 外框被其他程序压住，只剩内容区可见 | 相对插入 + 每 400 ms 检测标签栏是否被遮挡，被遮挡就复位层级 |
-| 进程崩溃后窗口停留在无边框状态 | 状态文件落盘，启动时按原始样式修复；停用状态下启动也会修复 |
-| 宿主退出时 explorer 窗口被连带销毁 | 不设置 owner，内容窗口是独立顶层窗口 |
+| 非最大化时资源管理器把「快速访问工具栏 + 标题」画进客户区，看起来像两块界面重叠 | 挂成子窗口后整行上移一个标题行，由父窗口裁掉（已实测验证） |
+| 宿主进程崩溃时，挂载的子窗口会随父窗口一起关闭 | 已知代价；窗口和目录信息会写进状态文件，可作为后续"崩溃后重开目录"的兜底 |
+| 进程崩溃后窗口停留在无边框/子窗口状态 | 子窗口通常随父窗口销毁；残留的顶层窗口由状态文件在启动时修复 |
 | 全局键盘钩子被安全软件关注 | 不注入、不读写其他进程内存；只在组合键命中且前台属于本插件时吞键 |
-| 多显示器 / 高 DPI 下位置错位 | 全程使用物理像素，`GetDpiForWindow` + `AdjustWindowRectExForDpi` + `MonitorFromRect` |
+| 多显示器 / 高 DPI 下位置错位 | 全程使用物理像素，`GetDpiForWindow` + `GetSystemMetricsForDpi` + `MonitorFromRect` |
 | 资源管理器自身重启（如更新、崩溃） | 窗口句柄失效 → 标签自动移除，最后一个标签消失时外框自动关闭 |
 | 新窗口打开很慢（网络路径）导致接管超时 | 待建标签请求 6 秒内有效，超时后新窗口退化为独立标签组，不影响使用 |
 | 用户同时装了 Clover | 启动时和运行中都会检测 `Clover_WidgetWin_0`，命中后记录日志并暂停插件 |
