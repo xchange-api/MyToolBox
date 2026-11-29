@@ -20,6 +20,7 @@ import win32security
 from core.logger import get_logger
 
 PIPE_PREFIX = r"\\.\pipe\MyToolBox"
+STOP_EVENT_PREFIX = r"Local\MyToolBox_Stop"
 # 以下三个常量目前未被任何代码引用：心跳超时检测尚未实现，
 # 参见审计报告 P1-6。
 HEARTBEAT_TIMEOUT = 15.0
@@ -40,6 +41,24 @@ def make_pipe_name(plugin_name, core_pid=None):
     """
     pid = core_pid or os.getpid()
     return f"{PIPE_PREFIX}\\{plugin_name}_{pid}"
+
+
+def make_stop_event_name(plugin_name, core_pid=None):
+    """拼出 helper 停止事件名。
+
+    Core 在拉起 helper 前创建这个手动重置事件；停止插件时 ``SetEvent``。
+    helper 在独立线程里等它，不依赖管道是否已经连上，因此不会因为
+    “stop 消息发不出去”而变成孤儿进程。
+
+    Args:
+        plugin_name: 插件名。
+        core_pid: Core 进程 PID，缺省取当前进程。
+
+    Returns:
+        形如 ``Local\\MyToolBox_Stop_sguard_limiter_1234`` 的事件名。
+    """
+    pid = core_pid or os.getpid()
+    return f"{STOP_EVENT_PREFIX}_{plugin_name}_{pid}"
 
 
 def _create_pipe_security():

@@ -7,12 +7,14 @@ helper 进程 PID 等），是托盘菜单、插件与 IPC 之间的中枢。
 import os
 import sys
 
-from PySide6.QtCore import QObject, Qt
+import win32api
+import win32event
+from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 
 from core import is_frozen
 from core.config_manager import ConfigManager
-from core.ipc_server import IpcServer
+from core.ipc_server import IpcServer, make_stop_event_name
 from core.logger import setup_logger, get_logger
 from core.plugin_manager import PluginManager
 from core.tray_manager import TrayManager
@@ -61,6 +63,7 @@ class MyToolBoxApp(QObject):
         self._active_helper_plugins = set()
         self._helper_statuses = {}
         self._helper_pids = {}
+        self._helper_events = {}
         self._autostart_enabled = False
 
         self._log = None
@@ -196,6 +199,24 @@ class MyToolBoxApp(QObject):
             超时回滚（审计报告 P1-4）。
         """
         self.ipc.listen(name)
+        # 先创建停止事件，helper 启动后打开它；这样即使管道没连上，
+        # 也能靠事件让 helper 退出（审计报告 P1-5）。
+        try:
+            event = win32event.CreateEvent(
+                None, True, False, make_stop_event_name(name))
+            win32event.ResetEvent(event)
+        except Exception as error:
+            event = None
+            self._log.error(f"创建 helper 停止事件失败: {error}")
+        if event is not None:
+            old = self._helper_events.pop(name, None)
+            if old is not None:
+                try:
+                    win32api.CloseHandle(old)
+                except Exception:
+                    pass
+            self._helper_events[name] = event
+
         exe = _get_exe_path()
         if is_frozen():
             args = f'--helper {name} --core-pid {os.getpid()}'
@@ -208,15 +229,50 @@ class MyToolBoxApp(QObject):
         self._helper_statuses[name] = {"running": False, "pids": []}
 
     def _stop_helper_plugin(self, name):
-        """向 helper 发送停止指令并清理本地状态。
+        """停止 helper：管道消息 + 停止事件 + 3 秒后按 PID 兜底。
 
-        Note:
-            只发信不等确认，也不按 PID 兜底终止；若 helper 当时尚未连上
-            管道，消息会被静默丢弃而进程继续存活（审计报告 P1-5）。
+        提权 helper 无法由普通权限的 Core 直接终止，所以真正的保底是
+        停止事件和 helper 内部的 Core 进程看门狗；按 PID 终止只是最后
+        一次尝试，失败时记录日志。
         """
         self.ipc.send(name, {"action": "stop"})
+        event = self._helper_events.pop(name, None)
+        if event is not None:
+            try:
+                win32event.SetEvent(event)
+            except Exception:
+                pass
+            finally:
+                try:
+                    win32api.CloseHandle(event)
+                except Exception:
+                    pass
+        pid = self._helper_pids.pop(name, None)
         self._active_helper_plugins.discard(name)
         self._helper_statuses.pop(name, None)
+        if pid:
+            QTimer.singleShot(
+                3000, lambda: self._force_kill_helper(name, int(pid)))
+
+    def _force_kill_helper(self, name, pid):
+        """3 秒后 helper 仍存活时尝试终止；提权进程可能拒绝。"""
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        PROCESS_TERMINATE = 0x0001
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+        if handle:
+            kernel32.TerminateProcess(handle, 0)
+            kernel32.CloseHandle(handle)
+            if self._log:
+                self._log.warning(
+                    f"强制终止残留 helper {name} (PID {pid})")
+            return
+        error = ctypes.get_last_error()
+        if error == 5 and self._log:
+            self._log.warning(
+                f"helper {name} (PID {pid}) 仍在运行；"
+                "提权进程无法从 Core 终止，请用任务管理器处理")
 
     def _on_ipc_message(self, plugin_name, msg):
         """处理 helper 上报的消息。

@@ -34,6 +34,7 @@ class IpcClient:
         self._handle = None
         self._running = False
         self._reader_thread = None
+        self._on_disconnect = None
         self._log = get_logger()
 
     def connect(self, timeout=10):
@@ -62,14 +63,17 @@ class IpcClient:
                 time.sleep(RECONNECT_DELAY)
         return False
 
-    def start_reader(self, callback):
+    def start_reader(self, callback, on_disconnect=None):
         """启动后台读取线程。
 
         Args:
             callback: 收到一条消息时调用，签名为 ``callback(msg_dict)``。
+            on_disconnect: 管道断开时调用，用于让 helper 主动退出，
+                避免 Core 退出后残留提权进程。
         """
         self._running = True
         self._reader_callback = callback
+        self._on_disconnect = on_disconnect
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self._reader_thread.start()
 
@@ -100,6 +104,11 @@ class IpcClient:
             except pywintypes.error:
                 break
         self._running = False
+        if self._on_disconnect:
+            try:
+                self._on_disconnect()
+            except Exception:
+                pass
 
     def _send(self, msg):
         """序列化为 JSON-line 后写入管道，未连接时静默丢弃。"""
