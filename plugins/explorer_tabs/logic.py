@@ -106,6 +106,32 @@ def title_band(caption, frame, padded):
     return max(1, int(caption) + int(frame) + int(padded))
 
 
+def rect_matches(actual, expected, tolerance=1):
+    """判断两个矩形是否在容差内相同。
+
+    几何同步时用 1px 容差，避免 DPI 取整导致每 400ms 反复
+    ``SetWindowPos``。
+
+    Args:
+        actual: 实际矩形 ``(x, y, width, height)``，可能为 ``None``。
+        expected: 期望矩形。
+        tolerance: 允许的单边误差（像素）。
+
+    Returns:
+        两个矩形都存在、长度一致且每个分量差值不超过 ``tolerance``。
+    """
+    if actual is None or expected is None:
+        return False
+    try:
+        if len(actual) != len(expected):
+            return False
+        return all(
+            abs(int(a) - int(b)) <= tolerance
+            for a, b in zip(actual, expected))
+    except (TypeError, ValueError):
+        return False
+
+
 def clamp_rect(rect, work_area):
     """把矩形限制在可用工作区内。
 

@@ -107,6 +107,24 @@ class ClampRectTest(unittest.TestCase):
             (0, 0, 1920, 1080))
 
 
+class RectMatchesTest(unittest.TestCase):
+    """几何同步的 1px 容差。"""
+
+    def test_exact_and_one_pixel_are_matched(self):
+        """完全相同或只差 1px 都算对齐。"""
+        self.assertTrue(logic.rect_matches((1, 2, 3, 4), (1, 2, 3, 4)))
+        self.assertTrue(logic.rect_matches((1, 2, 3, 4), (2, 2, 3, 4)))
+
+    def test_two_pixels_are_not_matched(self):
+        """差 2px 就要重新摆放。"""
+        self.assertFalse(logic.rect_matches((1, 2, 3, 4), (3, 2, 3, 4)))
+
+    def test_missing_or_malformed_rect(self):
+        """``None`` 或长度不一致时返回 False。"""
+        self.assertFalse(logic.rect_matches(None, (1, 2, 3, 4)))
+        self.assertFalse(logic.rect_matches((1, 2, 3), (1, 2, 3, 4)))
+
+
 class ShortcutTest(unittest.TestCase):
     """快捷键映射。"""
 

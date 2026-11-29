@@ -195,30 +195,49 @@ class ExplorerTabsManager(QObject):
         self._log.info("资源管理器多标签已启动")
 
     def stop(self):
-        """停止所有钩子并还原被接管的窗口。"""
+        """停止所有钩子并还原被接管的窗口。
+
+        每个外框单独隔离：一个外框还原失败不能阻断其余外框，也不能
+        让状态文件被提前清掉。
+        """
         if not self._running:
             return
         self._running = False
-        for timer in (self._scan_timer, self._clover_timer):
-            if timer is not None:
-                timer.stop()
-                timer.deleteLater()
-        self._scan_timer = None
-        self._clover_timer = None
-        self._uninstall_hook()
-        if self._keyboard is not None:
-            self._keyboard.stop()
-            self._keyboard = None
-        for frame in list(self._frames):
-            frame.detach_all()
-        self._frames.clear()
-        self._managed.clear()
-        self._pending.clear()
-        self._owned_roots = set()
-        self._recent_frame = None
-        self._originals = {}
-        state.clear(self._state_path)
-        self._log.info("资源管理器多标签已停止")
+        try:
+            for timer in (self._scan_timer, self._clover_timer):
+                if timer is not None:
+                    timer.stop()
+                    timer.deleteLater()
+            self._scan_timer = None
+            self._clover_timer = None
+            self._uninstall_hook()
+            if self._keyboard is not None:
+                self._keyboard.stop()
+                self._keyboard = None
+        except Exception as error:
+            self._log.error(f"停止多标签钩子失败: {error}")
+        restored_all = True
+        try:
+            for frame in list(self._frames):
+                try:
+                    frame.detach_all()
+                except Exception as error:
+                    restored_all = False
+                    self._log.error(
+                        f"还原标签组失败，窗口可能残留: {error}")
+        finally:
+            self._frames.clear()
+            self._managed.clear()
+            self._pending.clear()
+            self._owned_roots = set()
+            self._recent_frame = None
+            self._originals = {}
+            if restored_all:
+                state.clear(self._state_path)
+            else:
+                self._log.warning(
+                    "部分窗口未能还原，保留状态文件供下次启动修复")
+            self._log.info("资源管理器多标签已停止")
 
     def request_new_tab(self, frame):
         """为指定外框新建一个标签页。

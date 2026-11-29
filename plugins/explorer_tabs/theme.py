@@ -18,10 +18,8 @@ QTabBar::tab {
     color: #1f1f1f;
     border: 1px solid #cfcfcf;
     border-bottom: none;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
     padding: 5px 10px;
-    margin: 4px 2px 0 2px;
+    margin: 2px 2px 0 2px;
     min-width: 90px;
     max-width: 220px;
 }
@@ -32,8 +30,17 @@ QTabBar::tab:selected {
     background: #ffffff;
     color: #000000;
 }
-QTabBar::close-button {
-    subcontrol-position: right;
+QToolButton#tabCloseButton {
+    background: transparent;
+    border: none;
+    color: #666666;
+    font-size: 14px;
+    padding-right: 2px;
+}
+QToolButton#tabCloseButton:hover {
+    background: #d0d0d0;
+    border-radius: 2px;
+    color: #000000;
 }
 QToolButton#newTabButton {
     background: transparent;
@@ -67,10 +74,8 @@ QTabBar::tab {
     color: #e6e6e6;
     border: 1px solid #3d3d3d;
     border-bottom: none;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
     padding: 5px 10px;
-    margin: 4px 2px 0 2px;
+    margin: 2px 2px 0 2px;
     min-width: 90px;
     max-width: 220px;
 }
@@ -81,8 +86,17 @@ QTabBar::tab:selected {
     background: #1f1f1f;
     color: #ffffff;
 }
-QTabBar::close-button {
-    subcontrol-position: right;
+QToolButton#tabCloseButton {
+    background: transparent;
+    border: none;
+    color: #a8a8a8;
+    font-size: 14px;
+    padding-right: 2px;
+}
+QToolButton#tabCloseButton:hover {
+    background: #4a4a4a;
+    border-radius: 2px;
+    color: #ffffff;
 }
 QToolButton#newTabButton {
     background: transparent;

@@ -58,7 +58,7 @@ class ExplorerTabBar(QTabBar):
 class TabsFrame(QWidget):
     """一个资源管理器窗口外框，内部按标签切换多个原生窗口。"""
 
-    TAB_ROW_HEIGHT = 38
+    TAB_ROW_HEIGHT = 34
     # 暂不显示的标签窗口挪到这个坐标（屏幕上不可见，但仍处于显示状态）
     PARKED_X = -32000
     PARKED_Y = -32000
@@ -102,12 +102,14 @@ class TabsFrame(QWidget):
         row.setObjectName("tabBarRow")
         row.setFixedHeight(self.TAB_ROW_HEIGHT)
         row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(6, 4, 6, 0)
+        row_layout.setContentsMargins(6, 2, 6, 0)
         row_layout.setSpacing(2)
 
         self.tabbar = ExplorerTabBar(row)
         self.tabbar.setMovable(True)
-        self.tabbar.setTabsClosable(True)
+        # 用自定义关闭按钮，才能控制它和标签右边的距离；内置按钮
+        # 的位置由系统样式固定，QSS 的 margin 不生效。
+        self.tabbar.setTabsClosable(False)
         self.tabbar.setElideMode(Qt.TextElideMode.ElideRight)
         self.tabbar.setUsesScrollButtons(True)
         self.tabbar.setExpanding(False)
@@ -254,14 +256,24 @@ class TabsFrame(QWidget):
         """
         title = win32.get_window_text(hwnd) or "资源管理器"
         path = self._manager.shell.location_path(hwnd)
-        icon = self._manager.icon_for(path)
+        # 先挂进内容区；失败时直接抛出，避免留下指向顶层窗口的僵尸标签
+        win32.embed_child(hwnd, int(self.content.winId()))
         self._windows[hwnd] = TabInfo(
             hwnd=hwnd, snapshot=snapshot, title=title, path=path)
-        index = self.tabbar.addTab(icon, title)
+        index = self.tabbar.addTab(title)
         self.tabbar.setTabData(index, hwnd)
         self.tabbar.setTabToolTip(index, path or title)
-        # 挂进内容区，让外框自然裁剪掉资源管理器自己画的标题/工具栏行
-        win32.embed_child(hwnd, int(self.content.winId()))
+        close_button = QToolButton(self.tabbar)
+        close_button.setObjectName("tabCloseButton")
+        close_button.setText("×")
+        close_button.setAutoRaise(True)
+        close_button.setFixedSize(18, 18)
+        close_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_button.setToolTip("关闭标签页")
+        close_button.clicked.connect(
+            lambda _checked=False, value=hwnd: self.close_tab(value))
+        self.tabbar.setTabButton(
+            index, QTabBar.ButtonPosition.RightSide, close_button)
         if activate or not self._active:
             self._activate(hwnd, focus=focus)
 
@@ -310,27 +322,37 @@ class TabsFrame(QWidget):
                 self._activate(hwnd)
 
     def detach_all(self):
-        """还原所有窗口并关闭外框（停用插件时调用）。"""
+        """还原所有窗口并关闭外框（停用插件时调用）。
+
+        逐个窗口隔离：一个窗口还原失败不能让其余窗口也留在无边框状态。
+        """
         self._detaching = True
         self._timer.stop()
-        base = self._content_rect()
-        work = (
-            win32.get_work_area_for_rect(base) if base
-            else win32.get_work_area(int(self.winId())))
-        items = sorted(
-            self._windows.items(), key=lambda item: item[0] != self._active)
-        for offset, (hwnd, info) in enumerate(items):
-            if not win32.is_window(hwnd):
-                continue
-            if base is None:
-                rect = info.snapshot.rect
-            else:
-                rect = logic.clamp_rect(
-                    (base[0] + offset * 28, base[1] + offset * 28,
-                     base[2], base[3]), work)
-            win32.restore_window(info.snapshot, rect)
-        self._windows.clear()
-        self.close()
+        try:
+            base = self._content_rect()
+            work = (
+                win32.get_work_area_for_rect(base) if base
+                else win32.get_work_area(int(self.winId())))
+            items = sorted(
+                self._windows.items(),
+                key=lambda item: item[0] != self._active)
+            for offset, (hwnd, info) in enumerate(items):
+                if not win32.is_window(hwnd):
+                    continue
+                try:
+                    if base is None:
+                        rect = info.snapshot.rect
+                    else:
+                        rect = logic.clamp_rect(
+                            (base[0] + offset * 28, base[1] + offset * 28,
+                             base[2], base[3]), work)
+                    win32.restore_window(info.snapshot, rect)
+                except Exception as error:
+                    self._manager.log.error(
+                        f"还原窗口 {hwnd:#x} 失败: {error}")
+        finally:
+            self._windows.clear()
+            self.close()
 
     def _activate(self, hwnd, focus=True):
         """切换当前标签，并显示对应的原生窗口。"""
@@ -397,7 +419,8 @@ class TabsFrame(QWidget):
         )
         if raise_top:
             win32.raise_window(int(self.winId()))
-        if win32.get_window_rect(info.hwnd) != expected:
+        if not logic.rect_matches(
+                win32.get_window_rect(info.hwnd), expected):
             win32.move_child(
                 info.hwnd, (0, -title, client[0], client[1] + title))
 
@@ -449,7 +472,6 @@ class TabsFrame(QWidget):
         icon = self._manager.icon_for(path)
         index = self._index_of(info.hwnd)
         if index >= 0:
-            self.tabbar.setTabIcon(index, icon)
             self.tabbar.setTabToolTip(index, path)
         if info.hwnd == self._active:
             self.setWindowIcon(icon)
