@@ -29,7 +29,7 @@ def run_helper(core_pid):
     if not client.connect(timeout=10):
         sys.exit(1)
 
-    config = {"cpu_percent": 5, "monitor_interval": 3.0, "reapply_interval": 30.0}
+    config = {"cpu_percent": 5, "monitor_interval": 10.0, "reapply_interval": 30.0}
 
     limiter = SGuardLimiterCore(config)
 

@@ -178,7 +178,7 @@ class SGuardLimiterCore:
         self._thread = None
 
         self._cpu_percent = config.get("cpu_percent", 5)
-        self._monitor_interval = config.get("monitor_interval", 3.0)
+        self._monitor_interval = config.get("monitor_interval", 10.0)
         self._reapply_interval = config.get("reapply_interval", 30.0)
 
         self._on_status = None

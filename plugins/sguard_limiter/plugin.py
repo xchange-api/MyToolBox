@@ -17,7 +17,7 @@ class SGuardLimiterPlugin(Plugin):
     needs_admin = True
     default_config = {
         "cpu_percent": 5,
-        "monitor_interval": 3.0,
+        "monitor_interval": 10.0,
         "reapply_interval": 30.0,
     }
 
