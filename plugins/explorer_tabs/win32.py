@@ -622,6 +622,26 @@ def show_window(hwnd, command):
     user32.ShowWindow(hwnd, command)
 
 
+def hide_and_park(hwnd):
+    """把刚出现的新窗口立刻隐藏并挪出屏幕。
+
+    新建标签页的流程是先让资源管理器创建一个真正的窗口、再接管进来；
+    如果不处理，这个窗口会带着标题栏在桌面上停留几百毫秒。隐藏之后
+    窗口仍然可以正常初始化，接管时由 ``move_child`` 的
+    ``SWP_SHOWWINDOW`` 重新显示。
+
+    Args:
+        hwnd: 刚收到 ``EVENT_OBJECT_SHOW`` 的资源管理器窗口。
+    """
+    if is_zoomed(hwnd):
+        # 最大化窗口会忽略 SetWindowPos 的位置，先还原再挪走
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    user32.ShowWindow(hwnd, SW_HIDE)
+    user32.SetWindowPos(
+        hwnd, None, -32000, -32000, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+
+
 def _force_foreground(hwnd):
     """临时附加到当前前台线程的输入队列，绕过前台锁定。
 
@@ -787,7 +807,10 @@ def make_borderless(snap):
     Args:
         snap: ``snapshot()`` 的返回值。
     """
-    if snap.was_zoomed:
+    # 隐藏中的待接管窗口不要 SW_RESTORE：它会把窗口重新显示出来，
+    # 在桌面上闪一下。隐藏窗口直接改样式即可，接管后由 move_child
+    # 的 SWP_SHOWWINDOW 显示。
+    if snap.was_zoomed and is_window_visible(snap.hwnd):
         user32.ShowWindow(snap.hwnd, SW_RESTORE)
     apply_borderless_style(snap.hwnd)
 

@@ -125,6 +125,26 @@ class RectMatchesTest(unittest.TestCase):
         self.assertFalse(logic.rect_matches((1, 2, 3), (1, 2, 3, 4)))
 
 
+class IsParkedTest(unittest.TestCase):
+    """识别被挪到屏幕外的窗口。"""
+
+    def test_parked_coordinates(self):
+        """左上角小于等于停靠坐标时视为已停靠。"""
+        self.assertTrue(logic.is_parked((-32000, -32000, 800, 600)))
+        self.assertTrue(
+            logic.is_parked((logic.PARKED_COORDINATE, 100, 800, 600)))
+        self.assertTrue(
+            logic.is_parked((100, logic.PARKED_COORDINATE, 800, 600)))
+
+    def test_normal_and_missing_rect(self):
+        """正常位置、``None`` 和异常数据都不算停靠。"""
+        self.assertFalse(logic.is_parked((100, 100, 800, 600)))
+        self.assertFalse(logic.is_parked((-100, 100, 800, 600)))
+        self.assertFalse(logic.is_parked(None))
+        self.assertFalse(logic.is_parked((1, 2)))
+        self.assertFalse(logic.is_parked(("x", 0, 1, 1)))
+
+
 class ShortcutTest(unittest.TestCase):
     """快捷键映射。"""
 

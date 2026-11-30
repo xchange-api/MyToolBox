@@ -132,6 +132,32 @@ def rect_matches(actual, expected, tolerance=1):
         return False
 
 
+# 暂时不显示的窗口会被挪到这个坐标（屏幕上不可见）
+PARKED_COORDINATE = -30000
+
+
+def is_parked(rect):
+    """判断窗口矩形是否被挪到了屏幕外的停靠位置。
+
+    隐藏待接管窗口、以及停放非活动标签时都会把窗口移到 -32000 附近。
+    恢复时如果看到这个坐标，说明当前 rect 不是用户实际看到的位置，
+    应该改用接管快照里记录的位置。
+
+    Args:
+        rect: ``(x, y, width, height)``，可能为 ``None``。
+
+    Returns:
+        左上角任一坐标小于等于 ``PARKED_COORDINATE`` 时返回 ``True``。
+    """
+    if not rect:
+        return False
+    try:
+        return (int(rect[0]) <= PARKED_COORDINATE
+                or int(rect[1]) <= PARKED_COORDINATE)
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
 def clamp_rect(rect, work_area):
     """把矩形限制在可用工作区内。
 

@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QStyle
 
 from core import get_app_dir
 from core.logger import get_logger
-from plugins.explorer_tabs import state, win32
+from plugins.explorer_tabs import logic, state, win32
 from plugins.explorer_tabs.frame import TabsFrame
 from plugins.explorer_tabs.shortcuts import KeyboardHook
 from plugins.explorer_tabs.shell import ShellWindows
@@ -36,6 +36,14 @@ class _PendingTab:
 
     frame: TabsFrame
     deadline: float
+
+
+@dataclass
+class _Handoff:
+    """一个已被临时藏起来、等待接管的新窗口。"""
+
+    snapshot: win32.WindowSnapshot
+    client_rect: object = None
 
 
 def restore_leftovers(log):
@@ -98,6 +106,7 @@ class ExplorerTabsManager(QObject):
         self._recent_frame = None
         self._managed = set()
         self._pending = []
+        self._handoff = {}
         self._owned_roots = set()
         self._shell = ShellWindows()
         self._icon_provider = None
@@ -217,6 +226,15 @@ class ExplorerTabsManager(QObject):
         except Exception as error:
             self._log.error(f"停止多标签钩子失败: {error}")
         restored_all = True
+        # 还没接管的新窗口已经被藏起来了，停用前必须先放回原位
+        for hwnd, handoff in list(self._handoff.items()):
+            try:
+                win32.restore_window(handoff.snapshot)
+            except Exception as error:
+                restored_all = False
+                self._log.error(
+                    f"还原待接管窗口 {hwnd:#x} 失败: {error}")
+        self._handoff.clear()
         try:
             for frame in list(self._frames):
                 try:
@@ -362,6 +380,10 @@ class ExplorerTabsManager(QObject):
     def _save_state(self):
         """把当前所有接管快照写到磁盘，供崩溃后修复窗口使用。"""
         merged = {}
+        # 已被藏起来、还没接管的窗口也要记录：隐藏期间崩溃时，下次
+        # 启动才能靠状态文件把它找回来并还原
+        for handoff in self._handoff.values():
+            merged[handoff.snapshot.hwnd] = handoff.snapshot
         for frame in self._frames:
             merged.update(frame.snapshot_map())
         if not state.save(self._state_path, merged.values()):
@@ -389,15 +411,68 @@ class ExplorerTabsManager(QObject):
             return
         if win32.get_class_name(hwnd) != "CabinetWClass":
             return
-        self._adopt_queue.add(int(hwnd))
+        hwnd = int(hwnd)
+        # 新标签是先开一个真窗口再接管；在接管前先把它藏起来，否则
+        # 用户会看到一个带标题栏的资源管理器窗口闪一下。
+        if self._has_live_pending() and hwnd not in self._managed:
+            self._hide_for_handoff(hwnd)
+        self._adopt_queue.add(hwnd)
         QTimer.singleShot(0, self._drain_adopt_queue)
+
+    def _has_live_pending(self):
+        """是否有还没超时、且外框仍然存在的新标签请求。"""
+        now = time.monotonic()
+        return any(
+            item.deadline > now and item.frame in self._frames
+            for item in self._pending)
+
+    def _hide_for_handoff(self, hwnd):
+        """在接管前把新窗口藏到屏幕外。
+
+        第一次调用会记录窗口的原始快照（接管失败时还原用），并把快照
+        写进状态文件，这样即使进程在隐藏期间崩溃，下次启动也能把它找
+        回来。之后的重复 SHOW（例如资源管理器又把它最大化）只重新藏
+        一次。
+
+        Args:
+            hwnd: 刚显示出来的资源管理器窗口。
+        """
+        handoff = self._handoff.get(hwnd)
+        if handoff is None:
+            try:
+                snapshot = win32.snapshot(hwnd)
+                client_rect = win32.get_visible_client_rect(hwnd)
+            except Exception as error:
+                self._log.debug(
+                    f"记录待接管窗口 {hwnd:#x} 状态失败: {error}")
+                return
+            if client_rect and (client_rect[2] <= 1 or client_rect[3] <= 1):
+                # 窗口刚出现时可能还没布局，这种矩形不能拿来摆外框
+                client_rect = None
+            self._handoff[hwnd] = _Handoff(snapshot, client_rect)
+            try:
+                win32.set_exstyle(
+                    hwnd,
+                    win32.get_exstyle(hwnd) | win32.WS_EX_TOOLWINDOW)
+            except Exception:
+                pass
+        try:
+            win32.hide_and_park(hwnd)
+        except Exception as error:
+            self._log.debug(f"隐藏待接管窗口 {hwnd:#x} 失败: {error}")
+            return
+        if handoff is None:
+            # 隐藏后再落盘：窗口已经不可见，写文件慢一点也不会造成闪烁；
+            # 万一在写盘前崩溃，下次启动的兜底扫描还能接管它
+            self._save_state()
 
     def _drain_adopt_queue(self):
         """处理 WinEvent 收集到的待接管窗口。
 
         ``EVENT_OBJECT_SHOW`` 触发时窗口往往还没摆到最终位置（比如资源
         管理器正在恢复最大化状态），等一小会儿再接管，记录的原始矩形
-        和最大化状态才准确。
+        和最大化状态才准确。待接管窗口此时已经被藏起来，这段延迟用户
+        看不到。
         """
         if not self._running:
             return
@@ -412,6 +487,15 @@ class ExplorerTabsManager(QObject):
             return
         if hwnd in self._managed:
             return
+        if hwnd in self._handoff:
+            # 藏起来的窗口不再满足 is_candidate 的可见性检查，但它就是
+            # 我们等待的新标签窗口，直接接管
+            if win32.is_window(hwnd):
+                self._hide_for_handoff(hwnd)
+                self._adopt(hwnd)
+            else:
+                self._handoff.pop(hwnd, None)
+            return
         if self._is_adoptable(hwnd):
             self._adopt(hwnd)
         elif retries > 0:
@@ -423,7 +507,7 @@ class ExplorerTabsManager(QObject):
         if not self._running or self._blocked:
             return
         for hwnd in win32.enum_windows():
-            if hwnd in self._managed:
+            if hwnd in self._managed or hwnd in self._handoff:
                 continue
             if self._is_adoptable(hwnd):
                 self._try_adopt(hwnd, 0)
@@ -446,10 +530,22 @@ class ExplorerTabsManager(QObject):
         """接管一个资源管理器窗口。"""
         snap = None
         created = None
+        pending = None
+        handoff = self._handoff.pop(hwnd, None)
         try:
-            snap = self._with_original(hwnd, win32.snapshot(hwnd))
+            source = (
+                handoff.snapshot if handoff is not None
+                else win32.snapshot(hwnd))
+            snap = self._with_original(hwnd, source)
             win32.make_borderless(snap)
-            rect = win32.get_visible_client_rect(hwnd) or snap.rect
+            if handoff is not None and handoff.client_rect:
+                # 隐藏前记录的客户区最准，隐藏后资源管理器可能不再布局
+                rect = handoff.client_rect
+            else:
+                if logic.is_parked(win32.get_window_rect(hwnd)):
+                    # 上次在隐藏阶段崩溃，窗口还停在屏幕外，先摆回去
+                    win32.set_window_pos(hwnd, snap.rect)
+                rect = win32.get_visible_client_rect(hwnd) or snap.rect
             dpi = win32.get_dpi_for_window(hwnd)
             pending = self._pop_pending()
             frame = pending.frame if pending is not None else None
@@ -471,6 +567,11 @@ class ExplorerTabsManager(QObject):
             self._log.error(f"接管窗口 {hwnd:#x} 失败: {error}")
             if created is not None and not created.window_hwnds:
                 created.close()
+            if (handoff is not None and pending is None
+                    and self._pending):
+                # 这次接管在取出建标签请求前就失败了。丢掉对应请求，
+                # 否则窗口还原后又会被 SHOW 事件当成新标签重新藏起来。
+                self._pending.pop(0)
             if snap is not None:
                 try:
                     win32.restore_window(snap)
@@ -494,6 +595,17 @@ class ExplorerTabsManager(QObject):
         original = self._originals.get(hwnd)
         if original is None:
             return snap
+        if logic.is_parked(snap.rect):
+            # 上次在隐藏阶段崩溃：当前 rect 是屏幕外的停靠坐标，
+            # 用它还原会把窗口留在看不见的地方
+            return win32.WindowSnapshot(
+                hwnd=hwnd,
+                style=original.style,
+                exstyle=original.exstyle,
+                owner=original.owner,
+                rect=original.rect,
+                was_zoomed=original.was_zoomed,
+            )
         if not original.style & win32.WS_CAPTION:
             return snap
         if snap.style & win32.WS_CAPTION:
