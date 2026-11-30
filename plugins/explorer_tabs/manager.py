@@ -19,6 +19,7 @@ from plugins.explorer_tabs.frame import TabsFrame
 from plugins.explorer_tabs.shortcuts import KeyboardHook
 from plugins.explorer_tabs.shell import ShellWindows
 
+EVENT_OBJECT_CREATE = 0x8000
 EVENT_OBJECT_SHOW = 0x8002
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
@@ -107,6 +108,7 @@ class ExplorerTabsManager(QObject):
         self._managed = set()
         self._pending = []
         self._handoff = {}
+        self._hidden_pending = set()
         self._adopting = None
         self._owned_roots = set()
         self._shell = ShellWindows()
@@ -236,6 +238,13 @@ class ExplorerTabsManager(QObject):
                 self._log.error(
                     f"还原待接管窗口 {hwnd:#x} 失败: {error}")
         self._handoff.clear()
+        # 按隐藏方式创建、还没接管的窗口对用户不可见，直接关掉
+        for hwnd in list(self._hidden_pending):
+            try:
+                win32.post_close(hwnd)
+            except Exception:
+                pass
+        self._hidden_pending.clear()
         try:
             for frame in list(self._frames):
                 try:
@@ -269,7 +278,7 @@ class ExplorerTabsManager(QObject):
         target = self._new_tab_target(frame)
         self._pending.append(
             _PendingTab(frame, time.monotonic() + PENDING_TIMEOUT))
-        if not self._shell.open_new_window(target):
+        if not self._shell.open_new_window(target, hidden=True):
             self._pending.pop()
             self._log.warning("新建标签页失败：无法启动资源管理器窗口")
 
@@ -391,10 +400,10 @@ class ExplorerTabsManager(QObject):
             self._log.debug("写入接管状态文件失败，崩溃后可能无法自动修复窗口")
 
     def _install_hook(self):
-        """安装 ``EVENT_OBJECT_SHOW`` 钩子，尽快接管新窗口。"""
+        """安装窗口创建/显示钩子，尽快接管新窗口。"""
         self._hook_proc = win32.WinEventProc(self._on_win_event)
         self._hook = win32.user32.SetWinEventHook(
-            EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None,
+            EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None,
             self._hook_proc, 0, 0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
 
@@ -413,10 +422,21 @@ class ExplorerTabsManager(QObject):
         if win32.get_class_name(hwnd) != "CabinetWClass":
             return
         hwnd = int(hwnd)
-        # 新标签是先开一个真窗口再接管；在接管前先把它藏起来，否则
-        # 用户会看到一个带标题栏的资源管理器窗口闪一下。
+        # 新标签是按隐藏方式创建的：窗口不会显示，等接管时再嵌进内容区。
+        # EVENT_OBJECT_CREATE 比 SHOW 更早，能赶在资源管理器初始化完成前
+        # 就把它标记好。
         if hwnd in self._managed:
             return
+        if event == EVENT_OBJECT_CREATE:
+            if self._has_live_pending():
+                if hwnd not in self._handoff:
+                    self._hidden_pending.add(hwnd)
+                    QTimer.singleShot(
+                        ADOPT_DELAY_MS,
+                        lambda h=hwnd: self._try_adopt(h, 3))
+            return
+        # 兼容资源管理器忽略 SW_HIDE 的情况：一旦它把窗口显示出来，
+        # 立刻藏回去。
         if hwnd == self._adopting:
             # 接管过程中资源管理器可能再次把它显示出来（COM 调用会泵
             # 消息，SHOW 事件在 _adopt 里重入）。此时建标签请求已经被
@@ -496,6 +516,13 @@ class ExplorerTabsManager(QObject):
             return
         if hwnd in self._managed or hwnd == self._adopting:
             return
+        if hwnd in self._hidden_pending:
+            # 按隐藏方式创建的新标签窗口：它不会收到 SHOW，直接接管
+            self._hidden_pending.discard(hwnd)
+            if win32.is_window(hwnd):
+                self._hide_for_handoff(hwnd)
+                self._adopt(hwnd)
+            return
         if hwnd in self._handoff:
             # 藏起来的窗口不再满足 is_candidate 的可见性检查，但它就是
             # 我们等待的新标签窗口，直接接管
@@ -515,11 +542,30 @@ class ExplorerTabsManager(QObject):
         """兜底扫描，防止漏掉 WinEvent。"""
         if not self._running or self._blocked:
             return
+        has_pending = self._has_live_pending()
         for hwnd in win32.enum_windows():
-            if hwnd in self._managed or hwnd in self._handoff:
+            if (hwnd in self._managed or hwnd in self._handoff
+                    or hwnd in self._hidden_pending):
+                continue
+            if has_pending and self._is_hidden_candidate(hwnd):
+                # CREATE 事件漏掉时，隐藏窗口也能靠扫描找回来
+                self._hidden_pending.add(hwnd)
+                self._try_adopt(hwnd, 0)
                 continue
             if self._is_adoptable(hwnd):
                 self._try_adopt(hwnd, 0)
+
+    def _is_hidden_candidate(self, hwnd):
+        """判断隐藏窗口是否是等待接管的新标签窗口。"""
+        if win32.is_window_visible(hwnd):
+            return False
+        if win32.get_class_name(hwnd) != "CabinetWClass":
+            return False
+        if win32.get_style(hwnd) & win32.WS_CHILD:
+            return False
+        if win32.get_owner(hwnd):
+            return False
+        return win32.is_explorer_process(win32.get_pid(hwnd))
 
     def _is_adoptable(self, hwnd):
         """判断窗口是否应该被接管。

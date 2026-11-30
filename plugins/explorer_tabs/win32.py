@@ -846,17 +846,20 @@ def restore_window(snap, client_rect=None):
         user32.ShowWindow(snap.hwnd, SW_SHOWNOACTIVATE)
 
 
-def open_explorer_window(target):
+def open_explorer_window(target, hidden=False):
     """用系统资源管理器打开一个新窗口。
 
     Args:
         target: 本地路径或 ``shell:`` 虚拟位置。
+        hidden: 传 ``True`` 时让资源管理器把窗口创建成隐藏状态。新建
+            标签页用它来避免窗口先在桌面上闪一下。
 
     Returns:
         是否成功发起。
     """
     target = (target or "C:\\").replace('"', "")
     args = f'/n,"{target}"'
+    show = SW_HIDE if hidden else SW_SHOWNORMAL
     result = shell32.ShellExecuteW(
-        None, "open", "explorer.exe", args, None, SW_SHOWNORMAL)
+        None, "open", "explorer.exe", args, None, show)
     return int(result) > 32

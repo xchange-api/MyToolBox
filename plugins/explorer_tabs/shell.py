@@ -52,13 +52,15 @@ class ShellWindows:
         """返回窗口当前目录的本地路径；虚拟位置返回 ``None``。"""
         return logic.decode_location_url(self.location_url(hwnd))
 
-    def open_new_window(self, target):
+    def open_new_window(self, target, hidden=False):
         """在目标位置打开一个新的资源管理器窗口。
 
         Args:
             target: 本地路径或 ``shell:`` 虚拟位置；为空时打开 C 盘。
+            hidden: 是否让资源管理器把窗口创建成隐藏状态。新建标签时
+                传 ``True``，窗口就不会在桌面上闪一下，接管后再显示。
 
         Returns:
             是否成功发起。
         """
-        return win32.open_explorer_window(target)
+        return win32.open_explorer_window(target, hidden=hidden)
