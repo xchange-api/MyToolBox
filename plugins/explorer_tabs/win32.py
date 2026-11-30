@@ -633,10 +633,12 @@ def hide_and_park(hwnd):
     Args:
         hwnd: 刚收到 ``EVENT_OBJECT_SHOW`` 的资源管理器窗口。
     """
-    if is_zoomed(hwnd):
-        # 最大化窗口会忽略 SetWindowPos 的位置，先还原再挪走
-        user32.ShowWindow(hwnd, SW_RESTORE)
+    # 先隐藏：对可见的最大化窗口调用 SW_RESTORE 会把它重新显示出来，
+    # 反而多闪一次
     user32.ShowWindow(hwnd, SW_HIDE)
+    if is_zoomed(hwnd):
+        # 隐藏状态下直接去掉最大化位，SetWindowPos 才能把窗口挪走
+        set_style(hwnd, get_style(hwnd) & ~logic.WS_MAXIMIZE)
     user32.SetWindowPos(
         hwnd, None, -32000, -32000, 0, 0,
         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)

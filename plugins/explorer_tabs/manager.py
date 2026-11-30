@@ -107,6 +107,7 @@ class ExplorerTabsManager(QObject):
         self._managed = set()
         self._pending = []
         self._handoff = {}
+        self._adopting = None
         self._owned_roots = set()
         self._shell = ShellWindows()
         self._icon_provider = None
@@ -414,7 +415,15 @@ class ExplorerTabsManager(QObject):
         hwnd = int(hwnd)
         # 新标签是先开一个真窗口再接管；在接管前先把它藏起来，否则
         # 用户会看到一个带标题栏的资源管理器窗口闪一下。
-        if self._has_live_pending() and hwnd not in self._managed:
+        if hwnd in self._managed:
+            return
+        if hwnd == self._adopting:
+            # 接管过程中资源管理器可能再次把它显示出来（COM 调用会泵
+            # 消息，SHOW 事件在 _adopt 里重入）。此时建标签请求已经被
+            # 取走，不能再走 _hide_for_handoff，否则会用停靠坐标覆盖快照。
+            if not win32.get_style(hwnd) & win32.WS_CHILD:
+                win32.hide_and_park(hwnd)
+        elif self._has_live_pending():
             self._hide_for_handoff(hwnd)
         self._adopt_queue.add(hwnd)
         QTimer.singleShot(0, self._drain_adopt_queue)
@@ -485,7 +494,7 @@ class ExplorerTabsManager(QObject):
         """尝试接管窗口；窗口还没准备好时短暂重试。"""
         if not self._running or self._blocked:
             return
-        if hwnd in self._managed:
+        if hwnd in self._managed or hwnd == self._adopting:
             return
         if hwnd in self._handoff:
             # 藏起来的窗口不再满足 is_candidate 的可见性检查，但它就是
@@ -532,6 +541,7 @@ class ExplorerTabsManager(QObject):
         created = None
         pending = None
         handoff = self._handoff.pop(hwnd, None)
+        self._adopting = hwnd
         try:
             source = (
                 handoff.snapshot if handoff is not None
@@ -577,6 +587,8 @@ class ExplorerTabsManager(QObject):
                     win32.restore_window(snap)
                 except Exception:
                     pass
+        finally:
+            self._adopting = None
 
     def _with_original(self, hwnd, snap):
         """修正「上次异常退出」时丢失的原始样式。
