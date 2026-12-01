@@ -7,6 +7,7 @@
 import importlib
 import pkgutil
 
+from core.features import enabled_plugins
 from core.logger import get_logger
 
 
@@ -27,14 +28,19 @@ class PluginManager:
         self._log = get_logger()
 
     def discover(self):
-        """导入所有插件包并实例化。
+        """导入所有已启用插件包并实例化。
 
-        缺少 ``PLUGIN`` 属性或导入失败的插件会被记录日志后跳过。
+        ``build_features.json`` 里标记为禁用的插件不会被导入；缺少
+        ``PLUGIN`` 属性或导入失败的插件会被记录日志后跳过。
 
         Returns:
             插件名到插件实例的映射。
         """
+        enabled = enabled_plugins()
         for name in _iter_plugin_dirs():
+            if name not in enabled:
+                self._log.info(f"插件 {name} 未在构建配置中启用，跳过")
+                continue
             try:
                 mod = importlib.import_module(f"plugins.{name}")
                 if not hasattr(mod, "PLUGIN"):

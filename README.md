@@ -9,7 +9,7 @@ Windows 托盘工具箱：一个常驻托盘的小程序，按插件提供亮度
 | `brightness_controller` 亮度控制 | 开启 | 否 | 外接屏 DDC/CI + 笔记本内置屏 WMI 调亮度。点击托盘图标选择显示器；`Ctrl+Alt+↑/↓` 调节鼠标所在显示器；可选关机时软关显示器 |
 | `explorer_tabs` 资源管理器多标签 | 开启 | 否 | 给 Windows 10 资源管理器加标签：`Ctrl+T` 新建、`Ctrl+W` 关闭、`Ctrl+Tab` 切换、中键关闭；不注入 DLL，停用插件会还原窗口 |
 | `input_state_notifier` 输入状态通知 | 开启 | 否 | CapsLock / NumLock / 输入法状态变化时在右下角显示 Toast |
-| `sguard_limiter` SGuard 限速 | 关闭 | 是 | 检测 `SGuard64.exe` 并限制其 CPU / 线程 / IO 优先级；在独立提权 helper 中运行 |
+| `sguard_limiter` SGuard 限速 | 关闭 | 是 | 检测 `SGuard64.exe` 并限制其 CPU / 线程 / IO 优先级；在独立提权 helper 中运行，默认不参与构建 |
 
 程序没有主窗口。启动后常驻托盘，右键托盘图标可以启停单个插件、切换开机自启、退出。
 
@@ -95,6 +95,28 @@ Copy-Item config.json dist\config.json
 ```
 
 `build.ps1` 会先删除 `build/` 和 `dist/`，再用 `MyToolBox.spec` 打成 PyInstaller onefile。`sguard_limiter` 的 helper 与主程序是同一个 exe，通过 `--helper` 参数区分角色。
+
+### 构建时功能选择
+
+`build_features.json` 决定打包时包含哪些插件，默认不包含 `sguard_limiter`：
+
+```json
+{
+  "plugins": {
+    "brightness_controller": true,
+    "explorer_tabs": true,
+    "input_state_notifier": true,
+    "sguard_limiter": false
+  }
+}
+```
+
+```powershell
+.\build.ps1                          # 使用默认的 build_features.json
+.\build.ps1 -Features custom.json    # 使用另一份构建清单
+```
+
+未出现在文件里的插件沿用默认开关。构建脚本会把清单里的禁用插件加入 PyInstaller 的 `excludes`，只把启用的插件模块打进 exe；运行时 `PluginManager` 也会按同一份清单跳过未启用的插件。
 
 ## 开发工具
 

@@ -660,24 +660,45 @@ class BrightnessFlyout(QWidget):
     def _refresh_selection(self):
         """把界面同步到当前选中显示器：重读亮度、更新勾选与标题。
 
-        Note:
-            ``get_brightness`` 是同步 DDC 读，会在 GUI 线程上阻塞几十毫秒
-            （审计报告 P1-9）。
+        WMI 内置屏读亮度最长要等 2 秒，不能放在 GUI 线程上；这里先用
+        缓存值渲染，再由后台线程刷新（审计报告 A-3 / P1-9）。
         """
         if self._selected is None or self._slider is None:
             return
 
-        current = get_brightness(self._selected)
-        self._setting_values = True
-        try:
-            self._slider.setValue(current)
-            self._value_label.setText(str(current))
-        finally:
-            self._setting_values = False
+        current = getattr(self._selected, "_current", 0)
+        if current is None:
+            current = 0
+        self._apply_brightness(self._selected, current)
+        if self._selected.source == "wmi":
+            threading.Thread(
+                target=self._refresh_wmi_brightness,
+                args=(self._selected,),
+                daemon=True,
+            ).start()
 
         for monitor, check in self._list_rows:
             check.setVisible(monitor is self._selected)
         self._update_header()
+
+    def _refresh_wmi_brightness(self, monitor):
+        """后台读取 WMI 内置屏亮度，再回到 GUI 线程更新滑块。"""
+        value = get_brightness(monitor)
+        if value is None or self.app is None:
+            return
+        self.app.schedule_ui(
+            lambda: self._apply_brightness(monitor, value))
+
+    def _apply_brightness(self, monitor, value):
+        """把亮度写回滑块；只对当前选中的显示器生效。"""
+        if monitor is not self._selected or self._slider is None:
+            return
+        self._setting_values = True
+        try:
+            self._slider.setValue(value)
+            self._value_label.setText(str(value))
+        finally:
+            self._setting_values = False
 
     def _toggle_expanded(self):
         """点击标题行时展开/收起显示器列表。"""

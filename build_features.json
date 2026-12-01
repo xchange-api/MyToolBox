@@ -1,0 +1,8 @@
+{
+  "plugins": {
+    "brightness_controller": true,
+    "explorer_tabs": true,
+    "input_state_notifier": true,
+    "sguard_limiter": false
+  }
+}

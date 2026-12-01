@@ -1,48 +1,110 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import json
+import os
+
+SPEC_DIR = os.path.abspath(SPECPATH)
+FEATURES_PATH = os.environ.get("MYTOOLBOX_FEATURES") or os.path.join(
+    SPEC_DIR, "build_features.json")
+FEATURES_PATH = os.path.abspath(FEATURES_PATH)
+
+# 与 core/features.py 保持一致；构建配置缺失时按这份默认值打包
+DEFAULT_PLUGINS = {
+    "brightness_controller": True,
+    "explorer_tabs": True,
+    "input_state_notifier": True,
+    "sguard_limiter": False,
+}
+
+PLUGIN_MODULES = {
+    "brightness_controller": [
+        "plugins.brightness_controller",
+        "plugins.brightness_controller.plugin",
+        "plugins.brightness_controller.flyout",
+        "plugins.brightness_controller.ddcci",
+        "plugins.brightness_controller.wmi_brightness",
+        "plugins.brightness_controller.shutdown_hook",
+    ],
+    "explorer_tabs": [
+        "plugins.explorer_tabs",
+        "plugins.explorer_tabs.plugin",
+        "plugins.explorer_tabs.manager",
+        "plugins.explorer_tabs.frame",
+        "plugins.explorer_tabs.logic",
+        "plugins.explorer_tabs.shell",
+        "plugins.explorer_tabs.shortcuts",
+        "plugins.explorer_tabs.state",
+        "plugins.explorer_tabs.theme",
+        "plugins.explorer_tabs.win32",
+    ],
+    "input_state_notifier": [
+        "plugins.input_state_notifier",
+        "plugins.input_state_notifier.plugin",
+        "plugins.input_state_notifier.notifier",
+        "plugins.input_state_notifier.popup",
+    ],
+    "sguard_limiter": [
+        "plugins.sguard_limiter",
+        "plugins.sguard_limiter.plugin",
+        "plugins.sguard_limiter.plugin_helper",
+        "plugins.sguard_limiter.limiter",
+    ],
+}
+
+flags = dict(DEFAULT_PLUGINS)
+try:
+    with open(FEATURES_PATH, encoding="utf-8") as handle:
+        data = json.load(handle)
+    plugins = data.get("plugins", {}) if isinstance(data, dict) else {}
+    if isinstance(plugins, dict):
+        for name, enabled in plugins.items():
+            flags[str(name)] = bool(enabled)
+except (OSError, ValueError, TypeError):
+    pass
+
+enabled_plugins = [name for name, enabled in flags.items() if enabled]
+disabled_plugins = [name for name in PLUGIN_MODULES if name not in enabled_plugins]
+
+plugin_hidden = [
+    module
+    for name in enabled_plugins
+    for module in PLUGIN_MODULES.get(name, [])
+]
+plugin_excludes = [
+    module
+    for name in disabled_plugins
+    for module in PLUGIN_MODULES[name]
+]
+
+datas = [
+    ('plugins/brightness_controller/assets/fluent.ico',
+     'plugins/brightness_controller/assets'),
+]
+# 把合并后的开关写成固定文件名，运行时 core/features.py 只认
+# build_features.json；这样 -Features custom.json 也能正确生效。
+try:
+    work_dir = globals().get("WORKPATH") or os.path.join(SPEC_DIR, "build")
+    os.makedirs(work_dir, exist_ok=True)
+    effective_path = os.path.join(work_dir, "build_features.json")
+    with open(effective_path, "w", encoding="utf-8") as handle:
+        json.dump({"plugins": flags}, handle, ensure_ascii=False, indent=2)
+    datas.append((effective_path, '.'))
+except OSError:
+    pass
+
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[
-        ('plugins/brightness_controller/assets/fluent.ico', 'plugins/brightness_controller/assets'),
-    ],
+    datas=datas,
     hiddenimports=[
-        'core', 'core.app', 'core.config_manager', 'core.logger',
-        'core.plugin_manager', 'core.tray_manager', 'core.ui_dispatcher',
-        'core.ipc_server', 'core.ipc_client',
+        'core', 'core.app', 'core.config_manager', 'core.features',
+        'core.logger', 'core.plugin_manager', 'core.tray_manager',
+        'core.ui_dispatcher', 'core.ipc_server', 'core.ipc_client',
         'plugins', 'plugins.base',
-        'plugins.input_state_notifier',
-        'plugins.input_state_notifier.plugin',
-        'plugins.input_state_notifier.notifier',
-        'plugins.input_state_notifier.popup',
-        'plugins.sguard_limiter',
-        'plugins.sguard_limiter.plugin',
-        'plugins.sguard_limiter.plugin_helper',
-        'plugins.sguard_limiter.limiter',
-        'plugins.brightness_controller',
-        'plugins.brightness_controller.plugin',
-        'plugins.brightness_controller.flyout',
-        'plugins.brightness_controller.ddcci',
-        'plugins.brightness_controller.wmi_brightness',
-        'plugins.brightness_controller.shutdown_hook',
-        'plugins.explorer_tabs',
-        'plugins.explorer_tabs.plugin',
-        'plugins.explorer_tabs.manager',
-        'plugins.explorer_tabs.frame',
-        'plugins.explorer_tabs.logic',
-        'plugins.explorer_tabs.shell',
-        'plugins.explorer_tabs.shortcuts',
-        'plugins.explorer_tabs.state',
-        'plugins.explorer_tabs.theme',
-        'plugins.explorer_tabs.win32',
-        'win32com',
-        'win32com.client',
-        'pythoncom',
-        'PySide6.QtCore',
-        'PySide6.QtGui',
-        'PySide6.QtWidgets',
-    ],
+        'win32com', 'win32com.client', 'pythoncom',
+        'PySide6.QtCore', 'PySide6.QtGui', 'PySide6.QtWidgets',
+    ] + plugin_hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -86,7 +148,7 @@ a = Analysis(
         'PySide6.QtStateMachine',
         'PySide6.QtRemoteObjects',
         'PySide6.QtHttpServer',
-    ],
+    ] + plugin_excludes,
     noarchive=False,
     optimize=0,
 )

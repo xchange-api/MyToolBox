@@ -236,6 +236,8 @@ class MyToolBoxApp(QObject):
         一次尝试，失败时记录日志。
         """
         self.ipc.send(name, {"action": "stop"})
+        # 停止监听线程：句柄由监听线程自己关闭，避免跨线程互锁
+        self.ipc.stop(name)
         event = self._helper_events.pop(name, None)
         if event is not None:
             try:

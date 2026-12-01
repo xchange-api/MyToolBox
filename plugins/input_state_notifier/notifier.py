@@ -55,9 +55,29 @@ user32.SendMessageTimeoutW.argtypes = [
 ]
 user32.SendMessageTimeoutW.restype = wintypes.LPARAM
 
+user32.GetMessageW.argtypes = [
+    ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+    wintypes.UINT, wintypes.UINT,
+]
+user32.GetMessageW.restype = ctypes.c_int
+user32.PeekMessageW.argtypes = [
+    ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+    wintypes.UINT, wintypes.UINT, wintypes.UINT,
+]
+user32.PeekMessageW.restype = wintypes.BOOL
+user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.TranslateMessage.restype = wintypes.BOOL
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+user32.DispatchMessageW.restype = wintypes.LPARAM
+user32.PostThreadMessageW.argtypes = [
+    wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+]
+user32.PostThreadMessageW.restype = wintypes.BOOL
+
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
+WM_QUIT = 0x0012
 WM_IME_CONTROL = 0x0283
 IMC_GETOPENSTATUS = 0x0005
 IMC_GETCONVERSIONMODE = 0x0001
@@ -151,6 +171,7 @@ class InputStateMonitor:
         self._gesture_prev = None
 
         self._hook_id = None
+        self._hook_thread = None
         self._running = False
 
         self._toast_duration = config.get("toast_duration", 0.8)
@@ -409,16 +430,15 @@ class InputStateMonitor:
     def start(self):
         """安装全局低级键盘钩子并复位手势状态。
 
+        钩子放在独立线程里运行自己的 ``GetMessage`` 循环：
+        * 回调里同步查询 IME（最长 30ms）只阻塞这个线程，不再卡 GUI；
+        * 系统级按键处理不再挂在 Qt 主线程上，避免界面卡顿时连带
+          拖慢全系统键盘响应（审计报告 P1-12）。
+
         钩子安装失败不影响托盘功能，只是不再有提示。
         """
         if self._running:
             return
-
-        try:
-            hmod = kernel32.GetModuleHandleW(None)
-            self._hook_id = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_proc_cb, hmod, 0)
-        except Exception:
-            self._hook_id = None
 
         self._ctrl_down = False
         self._shift_solo = False
@@ -428,11 +448,49 @@ class InputStateMonitor:
         self._gesture_prev = None
 
         self._running = True
+        self._hook_thread = threading.Thread(
+            target=self._hook_loop,
+            name="input-state-hook",
+            daemon=True)
+        self._hook_thread.start()
+
+    def _hook_loop(self):
+        """钩子线程：安装钩子并运行消息循环。"""
+        msg = wintypes.MSG()
+        # 先创建线程消息队列，stop() 的 PostThreadMessage 才不会丢
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        try:
+            hmod = kernel32.GetModuleHandleW(None)
+            self._hook_id = user32.SetWindowsHookExW(
+                WH_KEYBOARD_LL, self._hook_proc_cb, hmod, 0)
+        except Exception:
+            self._hook_id = None
+        if not self._hook_id:
+            self._running = False
+            return
+        try:
+            while self._running:
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret == 0 or ret == -1:
+                    break
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            if self._hook_id:
+                user32.UnhookWindowsHookEx(self._hook_id)
+                self._hook_id = None
 
     def stop(self):
         """摘掉钩子并让正在进行的延迟查询作废。"""
         self._running = False
         self._ime_check_seq += 1
+
+        thread = self._hook_thread
+        if thread is not None:
+            if thread.ident:
+                user32.PostThreadMessageW(thread.ident, WM_QUIT, 0, 0)
+            thread.join(timeout=1.0)
+            self._hook_thread = None
 
         if self._hook_id:
             user32.UnhookWindowsHookEx(self._hook_id)
