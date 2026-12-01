@@ -467,67 +467,14 @@ class TabsFrame(QWidget):
             dialogs.append(hwnd)
         return dialogs
 
-    def _progress_windows(self):
-        """返回资源管理器的文件操作进度窗口。
-
-        这类窗口（``OperationStatusWindow``）通常没有 owner，也不会在
-        点击时激活；外框一旦被抬到前面就会把它盖住，而且它自己没法再
-        抢回层级。把它和自有弹框一起放在外框上面。
-        """
-        own_pid = win32.get_pid(int(self.winId()))
-        result = []
-        for hwnd in win32.enum_windows():
-            try:
-                if win32.get_class_name(hwnd) != "OperationStatusWindow":
-                    continue
-                if win32.get_pid(hwnd) == own_pid:
-                    continue
-                if not win32.is_window_visible(hwnd):
-                    continue
-                if win32.is_iconic(hwnd) or win32.is_cloaked(hwnd):
-                    continue
-            except Exception:
-                continue
-            result.append(hwnd)
-        return result
-
-    def _keep_progress_above(self):
-        """外框盖住进度窗口时，把它压回进度窗口下面。
-
-        只在「外框确实在进度窗口上面」时调整，避免把外框从下层拉上来
-        或每 400ms 重复改 z-order。
-        """
-        frame = int(self.winId())
-        progress = self._progress_windows()
-        if not progress:
-            return
-        order = []
-        hwnd = win32.user32.GetTopWindow(None)
-        while hwnd:
-            order.append(int(hwnd))
-            hwnd = win32.user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
-        try:
-            frame_index = order.index(frame)
-        except ValueError:
-            return
-        for target in progress:
-            try:
-                index = order.index(target)
-            except ValueError:
-                continue
-            if frame_index < index:
-                win32.place_below(frame, target)
-                return
-
     def _keep_owned_dialogs_above(self):
-        """把资源管理器弹框/进度窗口重新放回外框上方。
+        """把资源管理器模态弹框重新放回外框上方。
 
-        外框被抬到最前后，资源管理器的弹框会藏到外框后面；而此时标签
-        窗口已经被模态框禁用，看起来就像整个标签组卡死。文件复制进度
-        窗口没有 owner、也不能通过点击激活，同样需要主动压回外框上面。
+        外框被抬到最前后，资源管理器的模态弹框会藏到外框后面；而此时
+        标签窗口已经被模态框禁用，看起来就像整个标签组卡死。
         """
         frame = int(self.winId())
-        for dialog in self._owned_dialogs() + self._progress_windows():
+        for dialog in self._owned_dialogs():
             win32.place_below(frame, dialog)
 
     def _focus_owned_dialog(self):
@@ -570,9 +517,6 @@ class TabsFrame(QWidget):
             self._ensure_borderless(info.hwnd)
         if win32.get_foreground_window() == int(self.winId()):
             self._manager.touch_frame(self)
-            # 文件复制进度窗口没有 owner、点击也不会激活；外框在前台时
-            # 定期检查它是否被外框盖住，盖住就压回外框上面
-            self._keep_progress_above()
         self._sync_geometry()
 
     def _update_frame_title(self):

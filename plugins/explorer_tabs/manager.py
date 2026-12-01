@@ -23,6 +23,7 @@ from plugins.explorer_tabs.shell import ShellWindows
 
 EVENT_OBJECT_CREATE = 0x8000
 EVENT_OBJECT_SHOW = 0x8002
+EVENT_SYSTEM_CAPTURESTART = 0x0008
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
 OBJID_WINDOW = 0
@@ -125,6 +126,8 @@ class ExplorerTabsManager(QObject):
         self._originals = {}
         self._hook = None
         self._hook_proc = None
+        self._capture_hook = None
+        self._capture_proc = None
         self._adopt_queue = set()
         self._keyboard = None
         self._scan_timer = None
@@ -481,13 +484,44 @@ class ExplorerTabsManager(QObject):
             EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None,
             self._hook_proc, 0, 0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+        # 文件复制进度窗口是 WS_EX_NOACTIVATE，点击不会激活/抬升；
+        # 单独监听鼠标捕获（按下按钮）来把它提到前面。
+        self._capture_proc = win32.WinEventProc(self._on_capture_event)
+        self._capture_hook = win32.user32.SetWinEventHook(
+            EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTURESTART, None,
+            self._capture_proc, 0, 0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
 
     def _uninstall_hook(self):
         """卸载 WinEvent 钩子。"""
-        if self._hook:
-            win32.user32.UnhookWinEvent(self._hook)
-            self._hook = None
+        for hook_attr in ("_hook", "_capture_hook"):
+            hook = getattr(self, hook_attr)
+            if hook:
+                win32.user32.UnhookWinEvent(hook)
+                setattr(self, hook_attr, None)
         self._hook_proc = None
+        self._capture_proc = None
+
+    def _on_capture_event(self, hook, event, hwnd, id_object, id_child,
+                          thread_id, event_time):
+        """用户点击文件复制进度窗口时，把它提到外框前面。
+
+        这类窗口是 ``OperationStatusWindow``，没有 owner 且带
+        ``WS_EX_NOACTIVATE``：点击不会激活，也不会自己抬升。只在用户
+        真正点击它时提一次，其他时候保持正常的前后层级，用户可以把
+        外框点到前面把它压到后台。
+        """
+        if not self._running:
+            return
+        root = win32.get_root(hwnd)
+        if not root:
+            return
+        try:
+            if win32.get_class_name(root) != "OperationStatusWindow":
+                return
+        except Exception:
+            return
+        win32.raise_window_async(root)
 
     def _on_win_event(self, hook, event, hwnd, id_object, id_child,
                       thread_id, event_time):

@@ -611,6 +611,14 @@ def raise_window(hwnd):
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
 
 
+def raise_window_async(hwnd):
+    """把窗口提到最前，但不激活、不等待目标线程。"""
+    user32.SetWindowPos(
+        hwnd, HWND_TOP, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS)
+
+
 def place_below(hwnd, above):
     """把 ``hwnd`` 放到 ``above`` 窗口的正下方。
 
