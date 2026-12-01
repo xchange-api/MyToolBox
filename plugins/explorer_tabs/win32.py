@@ -41,6 +41,8 @@ SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SWP_SHOWWINDOW = 0x0040
 SWP_NOOWNERZORDER = 0x0200
+# 跨进程调用时不要等待目标线程处理，避免 Explorer 忙时卡住 UI 线程
+SWP_ASYNCWINDOWPOS = 0x4000
 
 HWND_TOP = 0
 GW_OWNER = 4
@@ -501,7 +503,7 @@ def set_window_pos(hwnd, rect):
     x, y, width, height = rect
     user32.SetWindowPos(
         hwnd, None, x, y, width, height,
-        SWP_NOZORDER | SWP_NOACTIVATE)
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)
 
 
 def get_parent(hwnd):
@@ -553,7 +555,8 @@ def move_child(hwnd, rect):
     x, y, width, height = rect
     user32.SetWindowPos(
         hwnd, None, x, y, width, height,
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS)
 
 
 def focus_child(hwnd):
@@ -631,6 +634,19 @@ def show_window(hwnd, command):
     user32.ShowWindow(hwnd, command)
 
 
+def hide_window(hwnd):
+    """异步隐藏窗口，不等待目标线程处理。
+
+    跨进程的 ``SetWindowPos`` 默认会等目标线程处理完；Explorer 初始化
+    新窗口时可能正忙，同步隐藏会把我们自己的 UI 线程卡住。这里用
+    ``SWP_ASYNCWINDOWPOS`` 把请求投递过去即可。
+    """
+    user32.SetWindowPos(
+        hwnd, None, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS)
+
+
 def hide_and_park(hwnd):
     """把刚出现的新窗口立刻隐藏并挪出屏幕。
 
@@ -642,15 +658,15 @@ def hide_and_park(hwnd):
     Args:
         hwnd: 刚收到 ``EVENT_OBJECT_SHOW`` 的资源管理器窗口。
     """
-    # 先隐藏：对可见的最大化窗口调用 SW_RESTORE 会把它重新显示出来，
-    # 反而多闪一次
-    user32.ShowWindow(hwnd, SW_HIDE)
+    # 先异步隐藏，避免同步 ShowWindow 阻塞 UI 线程
+    hide_window(hwnd)
     if is_zoomed(hwnd):
-        # 隐藏状态下直接去掉最大化位，SetWindowPos 才能把窗口挪走
+        # 最大化窗口会忽略 SetWindowPos 的位置，去掉最大化位后再挪走；
+        # 这一步只在最大化时执行
         set_style(hwnd, get_style(hwnd) & ~logic.WS_MAXIMIZE)
     user32.SetWindowPos(
         hwnd, None, -32000, -32000, 0, 0,
-        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS)
 
 
 def _force_foreground(hwnd):
@@ -807,7 +823,7 @@ def apply_borderless_style(hwnd):
     user32.SetWindowPos(
         hwnd, None, 0, 0, 0, 0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
-        | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS)
     if get_style(hwnd) & WS_CAPTION:
         raise RuntimeError("无法修改资源管理器窗口样式")
 

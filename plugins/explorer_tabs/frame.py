@@ -85,7 +85,6 @@ class TabsFrame(QWidget):
         self._detaching = False
         self._closing = False
         self._focusing_dialog = False
-        self._ticks = 0
 
         self._build_ui()
         self._timer = QTimer(self)
@@ -511,30 +510,14 @@ class TabsFrame(QWidget):
                     self.tabbar.setTabText(index, title)
                 self._update_frame_title()
 
-        self._ticks += 1
         info = self._windows.get(self._active)
         if info is not None:
-            if self._ticks % 5 == 0:
-                self._refresh_meta(info)
             # 每次 tick 都检查一次标题栏样式：读取样式很便宜，但一旦窗口
             # 被加回 WS_CAPTION，几何就会整体错位一个标题行。
             self._ensure_borderless(info.hwnd)
         if win32.get_foreground_window() == int(self.winId()):
             self._manager.touch_frame(self)
         self._sync_geometry()
-
-    def _refresh_meta(self, info):
-        """刷新当前标签的路径、图标和提示。"""
-        path = self._manager.shell.location_path(info.hwnd)
-        if not path or path == info.path:
-            return
-        info.path = path
-        icon = self._manager.icon_for(path)
-        index = self._index_of(info.hwnd)
-        if index >= 0:
-            self.tabbar.setTabToolTip(index, path)
-        if info.hwnd == self._active:
-            self.setWindowIcon(icon)
 
     def _update_frame_title(self):
         """用当前标签的标题更新外框标题和图标。"""

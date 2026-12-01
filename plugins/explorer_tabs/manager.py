@@ -5,7 +5,9 @@
 """
 
 import sys
+import threading
 import time
+import traceback
 from dataclasses import dataclass
 
 from PySide6.QtCore import QFileInfo, QObject, QTimer
@@ -29,6 +31,8 @@ CLOVER_CHECK_MS = 5000
 PENDING_TIMEOUT = 6.0
 # 发现新窗口后延迟一小会儿再接管，等资源管理器把窗口摆到最终位置
 ADOPT_DELAY_MS = 200
+# UI 线程超过这个时间没心跳就记录调用栈，方便定位卡顿
+WATCHDOG_TIMEOUT = 3.0
 
 
 @dataclass
@@ -125,6 +129,11 @@ class ExplorerTabsManager(QObject):
         self._keyboard = None
         self._scan_timer = None
         self._clover_timer = None
+        self._beat_timer = None
+        self._watchdog = None
+        self._watchdog_stop = threading.Event()
+        self._ui_thread = 0
+        self._heartbeat = 0.0
 
     @property
     def log(self):
@@ -158,10 +167,15 @@ class ExplorerTabsManager(QObject):
         if self._icon_provider is None:
             from PySide6.QtWidgets import QFileIconProvider
             self._icon_provider = QFileIconProvider()
+        started = time.perf_counter()
         try:
             icon = self._icon_provider.icon(QFileInfo(path))
         except Exception:
             icon = QIcon()
+        elapsed = time.perf_counter() - started
+        if elapsed > 0.2:
+            self._log.warning(
+                f"加载标签图标耗时 {elapsed * 1000:.0f}ms: {path}")
         if icon.isNull():
             icon = self._default_icon
         self._icon_cache[path] = icon
@@ -188,6 +202,7 @@ class ExplorerTabsManager(QObject):
         self._running = True
         self._originals = self._load_originals()
         self._install_hook()
+        self._start_watchdog()
         self._scan_timer = QTimer(self)
         self._scan_timer.setInterval(SCAN_INTERVAL_MS)
         self._scan_timer.timeout.connect(self._scan)
@@ -215,6 +230,7 @@ class ExplorerTabsManager(QObject):
         if not self._running:
             return
         self._running = False
+        self._stop_watchdog()
         try:
             for timer in (self._scan_timer, self._clover_timer):
                 if timer is not None:
@@ -266,6 +282,59 @@ class ExplorerTabsManager(QObject):
                 self._log.warning(
                     "部分窗口未能还原，保留状态文件供下次启动修复")
             self._log.info("资源管理器多标签已停止")
+
+    def _start_watchdog(self):
+        """启动 UI 线程看门狗。
+
+        Qt 的定时器、钩子回调和所有界面操作都在 UI 线程上；只要有一个
+        跨进程调用卡住，整个外框就会变成「(未响应)」。看门狗在独立线程
+        里检查心跳，超过阈值时把 UI 线程的调用栈写进日志，方便定位。
+        """
+        self._ui_thread = threading.get_ident()
+        self._heartbeat = time.monotonic()
+        self._watchdog_stop.clear()
+        self._watchdog = threading.Thread(
+            target=self._watchdog_loop,
+            name="explorer-tabs-watchdog",
+            daemon=True)
+        self._watchdog.start()
+        self._beat_timer = QTimer(self)
+        self._beat_timer.setInterval(500)
+        self._beat_timer.timeout.connect(self._beat)
+        self._beat_timer.start()
+
+    def _stop_watchdog(self):
+        """停止看门狗。"""
+        self._watchdog_stop.set()
+        if self._beat_timer is not None:
+            self._beat_timer.stop()
+            self._beat_timer.deleteLater()
+            self._beat_timer = None
+        if self._watchdog is not None:
+            self._watchdog.join(timeout=1.0)
+            self._watchdog = None
+
+    def _beat(self):
+        """UI 线程心跳。"""
+        self._heartbeat = time.monotonic()
+
+    def _watchdog_loop(self):
+        """后台检查 UI 线程是否长时间没有处理消息。"""
+        warned = False
+        while not self._watchdog_stop.wait(1.0):
+            stale = time.monotonic() - self._heartbeat
+            if stale < WATCHDOG_TIMEOUT:
+                warned = False
+                continue
+            if warned:
+                continue
+            frame = sys._current_frames().get(self._ui_thread)
+            stack = (
+                "".join(traceback.format_stack(frame))
+                if frame is not None else "<拿不到调用栈>")
+            self._log.warning(
+                f"UI 线程已阻塞 {stale:.1f}s，当前调用栈:\n{stack}")
+            warned = True
 
     def request_new_tab(self, frame):
         """为指定外框新建一个标签页。
@@ -396,7 +465,13 @@ class ExplorerTabsManager(QObject):
             merged[handoff.snapshot.hwnd] = handoff.snapshot
         for frame in self._frames:
             merged.update(frame.snapshot_map())
-        if not state.save(self._state_path, merged.values()):
+        started = time.perf_counter()
+        ok = state.save(self._state_path, merged.values())
+        elapsed = time.perf_counter() - started
+        if elapsed > 0.2:
+            self._log.warning(
+                f"写入接管状态文件耗时 {elapsed * 1000:.0f}ms")
+        if not ok:
             self._log.debug("写入接管状态文件失败，崩溃后可能无法自动修复窗口")
 
     def _install_hook(self):
@@ -473,7 +548,7 @@ class ExplorerTabsManager(QObject):
             return
         self._hidden_pending.add(hwnd)
         try:
-            win32.show_window(hwnd, win32.SW_HIDE)
+            win32.hide_window(hwnd)
         except Exception as error:
             self._log.debug(f"隐藏新窗口 {hwnd:#x} 失败: {error}")
         QTimer.singleShot(
@@ -633,10 +708,12 @@ class ExplorerTabsManager(QObject):
             if handoff is not None and handoff.client_rect:
                 # 隐藏前记录的客户区最准，隐藏后资源管理器可能不再布局
                 rect = handoff.client_rect
+            elif logic.is_parked(win32.get_window_rect(hwnd)):
+                # 上次在隐藏阶段崩溃，窗口还停在屏幕外；SetWindowPos 现在是
+                # 异步的，直接拿原始矩形，避免读到停靠坐标
+                win32.set_window_pos(hwnd, snap.rect)
+                rect = snap.rect
             else:
-                if logic.is_parked(win32.get_window_rect(hwnd)):
-                    # 上次在隐藏阶段崩溃，窗口还停在屏幕外，先摆回去
-                    win32.set_window_pos(hwnd, snap.rect)
                 rect = win32.get_visible_client_rect(hwnd) or snap.rect
             dpi = win32.get_dpi_for_window(hwnd)
             pending = self._pop_pending()
