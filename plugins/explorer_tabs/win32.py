@@ -306,6 +306,15 @@ def is_window_visible(hwnd):
     return bool(user32.IsWindowVisible(hwnd))
 
 
+def is_window_enabled(hwnd):
+    """窗口是否处于启用状态。
+
+    资源管理器弹出模态对话框时会禁用对应的标签窗口，可以用它判断
+    当前标签是不是被某个弹框挡住了。
+    """
+    return bool(user32.IsWindowEnabled(hwnd))
+
+
 def is_zoomed(hwnd):
     """窗口是否处于最大化状态。"""
     return bool(user32.IsZoomed(hwnd))

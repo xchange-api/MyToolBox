@@ -84,6 +84,7 @@ class TabsFrame(QWidget):
         self._active = 0
         self._detaching = False
         self._closing = False
+        self._focusing_dialog = False
         self._ticks = 0
 
         self._build_ui()
@@ -372,8 +373,13 @@ class TabsFrame(QWidget):
         self._ensure_borderless(hwnd)
         self._sync_geometry(raise_top=True)
         if focus:
-            win32.focus_child(hwnd)
-            self._manager.touch_frame(self)
+            if win32.is_window_enabled(hwnd):
+                win32.focus_child(hwnd)
+                self._manager.touch_frame(self)
+            else:
+                # 标签被模态弹框禁用了，焦点应该留在弹框上
+                self._focus_owned_dialog()
+        self._keep_owned_dialogs_above()
         self._update_frame_title()
 
     @staticmethod
@@ -419,6 +425,7 @@ class TabsFrame(QWidget):
         )
         if raise_top:
             win32.raise_window(int(self.winId()))
+            self._keep_owned_dialogs_above()
         if not logic.rect_matches(
                 win32.get_window_rect(info.hwnd), expected):
             win32.move_child(
@@ -430,6 +437,59 @@ class TabsFrame(QWidget):
         if not rect or rect[2] <= 1 or rect[3] <= 1:
             return None
         return rect
+
+    def _owned_dialogs(self):
+        """返回 owner 是本外框（或它的标签窗口）的可见资源管理器窗口。
+
+        资源管理器弹模态框时会拿标签窗口当 owner；窗口被 ``SetParent``
+        成子窗口后，Windows 会把 owner 解析成顶层外框，所以这里两个
+        owner 都要检查。
+        """
+        frame = int(self.winId())
+        own_pid = win32.get_pid(frame)
+        owners = set(self._windows)
+        owners.add(frame)
+        dialogs = []
+        for hwnd in win32.enum_windows():
+            if hwnd in owners:
+                continue
+            try:
+                if win32.get_owner(hwnd) not in owners:
+                    continue
+                if not win32.is_window_visible(hwnd):
+                    continue
+                if win32.is_iconic(hwnd) or win32.is_cloaked(hwnd):
+                    continue
+                if win32.get_pid(hwnd) == own_pid:
+                    # 排除本进程自己的 Qt 菜单/弹窗
+                    continue
+            except Exception:
+                continue
+            dialogs.append(hwnd)
+        return dialogs
+
+    def _keep_owned_dialogs_above(self):
+        """把资源管理器弹框重新放回外框上方。
+
+        外框被抬到最前后，资源管理器的弹框会藏到外框后面；而此时标签
+        窗口已经被模态框禁用，看起来就像整个标签组卡死。
+        """
+        frame = int(self.winId())
+        for dialog in self._owned_dialogs():
+            win32.place_below(frame, dialog)
+
+    def _focus_owned_dialog(self):
+        """把键盘焦点交给外框拥有的、最上层的可见弹框。"""
+        if self._focusing_dialog:
+            return
+        dialogs = self._owned_dialogs()
+        if not dialogs:
+            return
+        self._focusing_dialog = True
+        try:
+            win32.set_foreground(dialogs[0])
+        finally:
+            self._focusing_dialog = False
 
     def _on_tick(self):
         """定时同步标题、路径与几何位置。"""
@@ -604,6 +664,9 @@ class TabsFrame(QWidget):
             if self.isActiveWindow():
                 self._manager.touch_frame(self)
                 self._sync_geometry(raise_top=True)
+                info = self._windows.get(self._active)
+                if info is not None and not win32.is_window_enabled(info.hwnd):
+                    self._focus_owned_dialog()
         super().changeEvent(event)
 
     def closeEvent(self, event):
