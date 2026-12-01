@@ -75,6 +75,7 @@ tests/              单元测试（unittest）
 tools/              开发辅助脚本（Mock、联调工具）
 openspec/           变更提案、设计与规格文档
 build.ps1           PyInstaller 打包脚本
+build.cmd           打包入口（双击 / 右键运行，结束暂停）
 MyToolBox.spec      PyInstaller 配置
 ```
 
@@ -89,12 +90,20 @@ MyToolBox.spec      PyInstaller 配置
 ## 打包
 
 ```powershell
-.\build.ps1
-Copy-Item config.json dist\config.json
+.\build.cmd          # 双击 / 右键运行都可以，结束时会停留
+.\build.ps1          # 在终端里运行
 .\dist\MyToolBox.exe
 ```
 
-`build.ps1` 会先删除 `build/` 和 `dist/`，再用 `MyToolBox.spec` 打成 PyInstaller onefile。`sguard_limiter` 的 helper 与主程序是同一个 exe，通过 `--helper` 参数区分角色。
+- 构建前请先从托盘退出 MyToolBox，否则 `dist\MyToolBox.exe` 被占用；脚本会给出提示并退出。
+- `build.ps1` 会清理 `build/` 和旧 exe，但保留 `dist\config.json` 与日志。
+- 第一次构建后如果没有 `dist\config.json`，可以从项目根目录复制一份：
+
+```powershell
+Copy-Item config.json dist\config.json
+```
+
+`MyToolBox.spec` 会打成 PyInstaller onefile。`sguard_limiter` 的 helper 与主程序是同一个 exe，通过 `--helper` 参数区分角色。
 
 ### 构建时功能选择
 
