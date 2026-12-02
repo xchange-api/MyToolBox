@@ -238,5 +238,68 @@ class StateFileTest(unittest.TestCase):
             self.assertFalse(state.save(path, []))
 
 
+class FirstDisabledTest(unittest.TestCase):
+    """判断 owner 是否被模态弹框禁用。"""
+
+    def test_all_enabled_returns_zero(self):
+        """全部启用说明只是非模态进度窗口。"""
+        self.assertEqual(
+            logic.first_disabled([1, 2], lambda hwnd: True), 0)
+
+    def test_returns_first_disabled(self):
+        """返回第一个被禁用的句柄。"""
+        disabled = {2}
+        self.assertEqual(
+            logic.first_disabled([1, 2, 3], lambda h: h not in disabled), 2)
+
+    def test_skips_missing_and_failing_windows(self):
+        """0/None 和查询抛异常的句柄都跳过，不影响后面的判断。"""
+        def enabled_of(hwnd):
+            if hwnd == 1:
+                raise OSError("窗口已销毁")
+            return False
+        self.assertEqual(logic.first_disabled([0, None, 1, 2], enabled_of), 2)
+
+    def test_empty_list(self):
+        """没有候选窗口时返回 0。"""
+        self.assertEqual(logic.first_disabled([], lambda hwnd: False), 0)
+
+
+class ProgressWindowTest(unittest.TestCase):
+    """识别文件操作进度窗口（点击时提到外框前面）。"""
+
+    def test_copy_progress_window(self):
+        """复制的进度窗口没有 owner，靠类名识别。"""
+        self.assertTrue(logic.is_progress_window(
+            logic.PROGRESS_WINDOW_CLASS, 0, logic.WS_EX_NOACTIVATE,
+            0, set()))
+
+    def test_copy_progress_window_without_noactivate(self):
+        """类名识别不依赖扩展样式，保持原行为。"""
+        self.assertTrue(logic.is_progress_window(
+            logic.PROGRESS_WINDOW_CLASS, 0, 0, 0, set()))
+
+    def test_third_party_progress_window_owned_by_tab(self):
+        """7-Zip 的移动进度窗口靠 owner 识别。"""
+        self.assertTrue(logic.is_progress_window(
+            "7zStatusWindow", 0, logic.WS_EX_NOACTIVATE, 0x1234, {0x1234}))
+
+    def test_third_party_window_without_owned_owner(self):
+        """owner 不是接管窗口时不动它。"""
+        self.assertFalse(logic.is_progress_window(
+            "7zStatusWindow", 0, logic.WS_EX_NOACTIVATE, 0x5678, {0x1234}))
+
+    def test_normal_window_is_ignored(self):
+        """没有 WS_EX_NOACTIVATE 的普通窗口交给系统自己抬升。"""
+        self.assertFalse(logic.is_progress_window(
+            "7zStatusWindow", 0, 0, 0x1234, {0x1234}))
+
+    def test_child_window_is_ignored(self):
+        """子窗口跟随父窗口，不需要单独处理。"""
+        self.assertFalse(logic.is_progress_window(
+            logic.PROGRESS_WINDOW_CLASS, logic.WS_CHILD,
+            logic.WS_EX_NOACTIVATE, 0, set()))
+
+
 if __name__ == "__main__":
     unittest.main()

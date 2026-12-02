@@ -510,12 +510,18 @@ class ExplorerTabsManager(QObject):
 
     def _on_capture_event(self, hook, event, hwnd, id_object, id_child,
                           thread_id, event_time):
-        """用户点击文件复制进度窗口时，把它提到外框前面。
+        """用户点击文件操作进度窗口时，把它提到外框前面。
 
-        这类窗口是 ``OperationStatusWindow``，没有 owner 且带
-        ``WS_EX_NOACTIVATE``：点击不会激活，也不会自己抬升。只在用户
-        真正点击它时提一次，其他时候保持正常的前后层级，用户可以把
-        外框点到前面把它压到后台。
+        这类窗口带 ``WS_EX_NOACTIVATE``：点击不会激活，也不会自己抬升，
+        被外框（或别的程序）压住后就一直藏在后面。只在用户真正点击它时
+        提一次，其他时候保持正常的前后层级，用户可以把外框点到前面把它
+        压到后台。
+
+        两类都会处理：
+
+        - 复制的进度窗口 ``OperationStatusWindow``，没有 owner；
+        - 其他程序画的进度窗口（例如 7-Zip 解压后移动文件），owner 是
+          本次操作发起处的资源管理器窗口。
         """
         if not self._running:
             return
@@ -523,7 +529,12 @@ class ExplorerTabsManager(QObject):
         if not root:
             return
         try:
-            if win32.get_class_name(root) != "OperationStatusWindow":
+            if not win32.is_window_visible(root):
+                return
+            if not logic.is_progress_window(
+                    win32.get_class_name(root), win32.get_style(root),
+                    win32.get_exstyle(root), win32.get_owner(root),
+                    self._owned_roots):
                 return
         except Exception:
             return

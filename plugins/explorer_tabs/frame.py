@@ -85,6 +85,8 @@ class TabsFrame(QWidget):
         self._detaching = False
         self._closing = False
         self._focusing_dialog = False
+        # 已经记录过的非模态弹框，避免每 400ms 重复写日志
+        self._ignored_popups = set()
 
         self._build_ui()
         self._timer = QTimer(self)
@@ -455,17 +457,32 @@ class TabsFrame(QWidget):
         return rect
 
     def _owned_dialogs(self):
-        """返回 owner 是本外框（或它的标签窗口）的可见资源管理器窗口。
+        """返回 owner 是本外框（或它的标签窗口）的可见**模态**窗口。
 
         资源管理器弹模态框时会拿标签窗口当 owner；窗口被 ``SetParent``
         成子窗口后，Windows 会把 owner 解析成顶层外框，所以这里两个
         owner 都要检查。
+
+        非模态窗口（例如 7-Zip 解压后移动文件的进度窗口）不参与：把它
+        当模态弹框压在外框上面，会让外框每次一激活就被压回它下面，表现
+        为「只能点进度窗口，点不到多标签外框」。
         """
+        popups = self._owned_popups()
+        if not popups:
+            return []
+        if not self._modal_owner():
+            for hwnd in popups:
+                self._log_ignored_popup(hwnd)
+            return []
+        return popups
+
+    def _owned_popups(self):
+        """枚举 owner 属于本外框或标签窗口的可见顶层窗口。"""
         frame = int(self.winId())
         own_pid = win32.get_pid(frame)
         owners = set(self._windows)
         owners.add(frame)
-        dialogs = []
+        popups = []
         for hwnd in win32.enum_windows():
             if hwnd in owners:
                 continue
@@ -481,14 +498,47 @@ class TabsFrame(QWidget):
                     continue
             except Exception:
                 continue
-            dialogs.append(hwnd)
-        return dialogs
+            popups.append(hwnd)
+        return popups
+
+    def _modal_owner(self):
+        """返回被模态弹框禁用的标签窗口句柄，没有时返回 ``0``。
+
+        资源管理器弹出真正的模态对话框时会禁用 owner，用户点标签窗口
+        不会再有反应；非模态进度窗口不会禁用 owner。这是两种「长得一样」
+        的弹框之间唯一可靠的差别。
+        """
+        alive = [hwnd for hwnd in self._windows if win32.is_window(hwnd)]
+        if not alive:
+            return 0
+        return logic.first_disabled(alive, win32.is_window_enabled)
+
+    def _log_ignored_popup(self, hwnd):
+        """记录被当作非模态窗口忽略的弹框，方便以后排查同类问题。
+
+        同一个句柄只记一次；这类窗口只会在文件操作期间短暂出现，日志
+        留在 debug 级别即可。
+        """
+        if hwnd in self._ignored_popups:
+            return
+        if len(self._ignored_popups) > 64:
+            self._ignored_popups.clear()
+        self._ignored_popups.add(hwnd)
+        try:
+            self._manager.log.debug(
+                f"忽略非模态窗口 {hwnd:#x}"
+                f" class={win32.get_class_name(hwnd)}"
+                f" exstyle={win32.get_exstyle(hwnd):#x}"
+                f" owner={win32.get_owner(hwnd):#x}")
+        except Exception:
+            pass
 
     def _keep_owned_dialogs_above(self):
         """把资源管理器模态弹框重新放回外框上方。
 
         外框被抬到最前后，资源管理器的模态弹框会藏到外框后面；而此时
-        标签窗口已经被模态框禁用，看起来就像整个标签组卡死。
+        标签窗口已经被模态框禁用，看起来就像整个标签组卡死。非模态的
+        进度窗口不在此列，否则外框会被反复压回它下面。
         """
         frame = int(self.winId())
         for dialog in self._owned_dialogs():

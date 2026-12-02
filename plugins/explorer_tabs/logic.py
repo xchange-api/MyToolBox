@@ -15,6 +15,10 @@ WS_MAXIMIZE = 0x01000000
 
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
+WS_EX_NOACTIVATE = 0x08000000
+
+# 复制的进度窗口类名；移动/解压类操作可能由别的程序自己画窗口
+PROGRESS_WINDOW_CLASS = "OperationStatusWindow"
 
 VK_TAB = 0x09
 VK_T = 0x54
@@ -156,6 +160,64 @@ def is_parked(rect):
                 or int(rect[1]) <= PARKED_COORDINATE)
     except (TypeError, ValueError, IndexError):
         return False
+
+
+def first_disabled(windows, enabled_of):
+    """返回候选窗口里第一个处于禁用状态的句柄。
+
+    资源管理器弹出真正的模态对话框时，会把它的 owner 窗口（标签窗口）
+    禁用掉；而 7-Zip 这类程序在解压后移动文件时弹出的进度窗口虽然也拿
+    资源管理器窗口当 owner，却不会禁用 owner。用这个差别把「真模态
+    弹框」和「非模态进度窗口」区分开。
+
+    Args:
+        windows: 候选窗口句柄序列，0 或 ``None`` 会被跳过。
+        enabled_of: 接收句柄、返回 ``bool`` 启用状态的回调。
+
+    Returns:
+        第一个被禁用的句柄；全部启用或都取不到状态时返回 ``0``。
+    """
+    for hwnd in windows:
+        if not hwnd:
+            continue
+        try:
+            if not enabled_of(hwnd):
+                return int(hwnd)
+        except Exception:
+            continue
+    return 0
+
+
+def is_progress_window(class_name, style, exstyle, owner, owned_roots):
+    """判断窗口是否是文件操作的进度窗口，点击时需要临时提到外框前面。
+
+    分两类：
+
+    - 复制的进度窗口 ``OperationStatusWindow``：没有 owner，带
+      ``WS_EX_NOACTIVATE``，点击不会激活也不会自己抬升；
+    - 其他程序（例如 7-Zip 解压后移动文件）自己画的进度窗口：同样带
+      ``WS_EX_NOACTIVATE``，owner 是本次操作发起处的资源管理器窗口。
+
+    第一类沿用原来的类名判断，不看 owner；第二类要求 owner 属于本插件
+    接管的窗口，避免误抬别的程序的浮层。
+
+    Args:
+        class_name: 窗口类名。
+        style: ``GWL_STYLE``。
+        exstyle: ``GWL_EXSTYLE``。
+        owner: owner 窗口句柄，没有 owner 时为 0。
+        owned_roots: 本插件接管的外框与标签窗口句柄集合。
+
+    Returns:
+        是进度窗口时返回 ``True``。
+    """
+    if style & WS_CHILD:
+        return False
+    if class_name == PROGRESS_WINDOW_CLASS:
+        return True
+    if not exstyle & WS_EX_NOACTIVATE:
+        return False
+    return bool(owner) and owner in owned_roots
 
 
 def clamp_rect(rect, work_area):
