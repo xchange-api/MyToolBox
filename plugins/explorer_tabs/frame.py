@@ -321,6 +321,23 @@ class TabsFrame(QWidget):
             if hwnd:
                 self._activate(hwnd)
 
+    def activate_tab(self, hwnd):
+        """激活指定窗口对应的标签。
+
+        供管理器在外部程序复用已接管窗口时调用，让标签页像浏览器
+        一样跟着切到前面。
+
+        Args:
+            hwnd: 资源管理器窗口句柄。
+
+        Returns:
+            窗口属于本外框时返回 ``True``。
+        """
+        if hwnd not in self._windows:
+            return False
+        self._activate(hwnd)
+        return True
+
     def detach_all(self):
         """还原所有窗口并关闭外框（停用插件时调用）。
 

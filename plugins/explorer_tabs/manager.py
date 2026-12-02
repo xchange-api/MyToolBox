@@ -23,6 +23,8 @@ from plugins.explorer_tabs.shell import ShellWindows
 
 EVENT_OBJECT_CREATE = 0x8000
 EVENT_OBJECT_SHOW = 0x8002
+EVENT_OBJECT_FOCUS = 0x8005
+EVENT_OBJECT_SELECTION = 0x8006
 EVENT_SYSTEM_CAPTURESTART = 0x0008
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
@@ -115,6 +117,7 @@ class ExplorerTabsManager(QObject):
         self._handoff = {}
         self._hidden_pending = set()
         self._adopting = None
+        self._activating_managed = False
         self._owned_roots = set()
         self._shell = ShellWindows()
         self._icon_provider = None
@@ -480,8 +483,11 @@ class ExplorerTabsManager(QObject):
     def _install_hook(self):
         """安装窗口创建/显示钩子，尽快接管新窗口。"""
         self._hook_proc = win32.WinEventProc(self._on_win_event)
+        # FOCUS / SELECTION 用来发现「浏览器里定位文件」这类外部操作：
+        # 资源管理器会复用已经接管的窗口，而不是新建窗口，此时只有
+        # 焦点/选中项变化，没有新的 CabinetWClass 可以接管。
         self._hook = win32.user32.SetWinEventHook(
-            EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, None,
+            EVENT_OBJECT_CREATE, EVENT_OBJECT_SELECTION, None,
             self._hook_proc, 0, 0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
         # 文件复制进度窗口是 WS_EX_NOACTIVATE，点击不会激活/抬升；
@@ -525,12 +531,17 @@ class ExplorerTabsManager(QObject):
 
     def _on_win_event(self, hook, event, hwnd, id_object, id_child,
                       thread_id, event_time):
-        """窗口创建/显示事件：接管新出现的资源管理器窗口。"""
+        """窗口创建/显示/焦点事件：接管新窗口或切到被复用的标签。"""
+        hwnd = int(hwnd)
+        if event in (EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTION):
+            # 已经接管的窗口被外部程序（例如浏览器的「在文件夹中显示」）
+            # 复用时，不会再创建新窗口，只能靠焦点/选中项变化把它切到前面。
+            self._activate_managed(hwnd)
+            return
         if id_object != OBJID_WINDOW or id_child != 0:
             return
         if win32.get_class_name(hwnd) != "CabinetWClass":
             return
-        hwnd = int(hwnd)
         if hwnd in self._managed:
             return
         if event == EVENT_OBJECT_CREATE:
@@ -868,6 +879,65 @@ class ExplorerTabsManager(QObject):
         root = win32.get_root(foreground)
         for frame in self._frames:
             if int(frame.winId()) == root or root in frame.window_hwnds:
+                return frame
+        return None
+
+    def _activate_managed(self, hwnd):
+        """把已接管窗口所在的标签切到前面。
+
+        浏览器「在文件夹中显示」之类的操作会复用已经存在的资源管理器
+        窗口，而不是创建新窗口。窗口被挂成子窗口后，资源管理器对它的
+        ``SetForegroundWindow`` 会失败，所以只能在焦点/选中项变化时
+        主动切换标签并把外框提到前台。
+
+        Args:
+            hwnd: 收到事件的窗口，可能是资源管理器内部的子控件。
+        """
+        if not self._running or self._activating_managed:
+            return
+        if self._adopting is not None:
+            # 接管过程中的焦点事件不能反过来再切标签
+            return
+        target = self._managed_ancestor(hwnd)
+        if not target:
+            return
+        frame = self._frame_for_hwnd(target)
+        if frame is None or frame.is_closing:
+            return
+        if (frame.active_hwnd == target
+                and win32.get_foreground_window() == int(frame.winId())):
+            # 用户本来就在这个标签上，避免每次点击文件都重复切换
+            return
+        self._activating_managed = True
+        try:
+            if frame.activate_tab(target):
+                self._recent_frame = frame
+        finally:
+            self._activating_managed = False
+
+    def _managed_ancestor(self, hwnd):
+        """从任意子窗口向上找到本插件接管的资源管理器窗口。
+
+        Args:
+            hwnd: 事件对应的窗口句柄。
+
+        Returns:
+            最近的已接管窗口句柄；不属于本插件时返回 ``0``。
+        """
+        current = int(hwnd)
+        for _ in range(32):
+            if current in self._managed:
+                return current
+            parent = win32.get_parent(current)
+            if not parent:
+                break
+            current = parent
+        return 0
+
+    def _frame_for_hwnd(self, hwnd):
+        """返回承载指定资源管理器窗口的外框。"""
+        for frame in self._frames:
+            if hwnd in frame.window_hwnds:
                 return frame
         return None
 
