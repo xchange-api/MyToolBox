@@ -20,6 +20,18 @@ WS_EX_NOACTIVATE = 0x08000000
 # 复制的进度窗口类名；移动/解压类操作可能由别的程序自己画窗口
 PROGRESS_WINDOW_CLASS = "OperationStatusWindow"
 
+# 窗口钩子事件号。``SetWinEventHook`` 的区间是闭区间，把 FOCUS/SELECTION
+# 纳入后 HIDE/REORDER/DESTROY 也会一起送进来，必须显式分流。
+EVENT_OBJECT_CREATE = 0x8000
+EVENT_OBJECT_SHOW = 0x8002
+EVENT_OBJECT_FOCUS = 0x8005
+EVENT_OBJECT_SELECTION = 0x8006
+
+WIN_EVENT_ACTIVATE = "activate"
+WIN_EVENT_CREATE = "create"
+WIN_EVENT_SHOW = "show"
+WIN_EVENT_IGNORE = "ignore"
+
 VK_TAB = 0x09
 VK_T = 0x54
 VK_W = 0x57
@@ -160,6 +172,29 @@ def is_parked(rect):
                 or int(rect[1]) <= PARKED_COORDINATE)
     except (TypeError, ValueError, IndexError):
         return False
+
+
+def classify_win_event(event):
+    """把窗口钩子事件分成需要处理的三类，其余一律忽略。
+
+    ``SetWinEventHook`` 的区间是闭区间，把 FOCUS/SELECTION 纳入后，
+    HIDE/REORDER/DESTROY 也会一起送进来。它们不能走 SHOW 的兜底逻辑，
+    否则会把已经显示或正在销毁的窗口重新隐藏。
+
+    Args:
+        event: ``WinEventProc`` 收到的事件号。
+
+    Returns:
+        ``WIN_EVENT_ACTIVATE`` / ``WIN_EVENT_CREATE`` /
+        ``WIN_EVENT_SHOW`` / ``WIN_EVENT_IGNORE`` 之一。
+    """
+    if event in (EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTION):
+        return WIN_EVENT_ACTIVATE
+    if event == EVENT_OBJECT_CREATE:
+        return WIN_EVENT_CREATE
+    if event == EVENT_OBJECT_SHOW:
+        return WIN_EVENT_SHOW
+    return WIN_EVENT_IGNORE
 
 
 def first_disabled(windows, enabled_of):

@@ -238,6 +238,31 @@ class StateFileTest(unittest.TestCase):
             self.assertFalse(state.save(path, []))
 
 
+class ClassifyWinEventTest(unittest.TestCase):
+    """窗口钩子事件分流，HIDE/REORDER 不能走 SHOW 逻辑。"""
+
+    def test_focus_and_selection_activate(self):
+        """焦点/选中项变化用来切换被外部复用的标签。"""
+        for event in (logic.EVENT_OBJECT_FOCUS, logic.EVENT_OBJECT_SELECTION):
+            self.assertEqual(
+                logic.classify_win_event(event), logic.WIN_EVENT_ACTIVATE)
+
+    def test_create_and_show(self):
+        """创建和显示事件分别走接管和兜底隐藏。"""
+        self.assertEqual(
+            logic.classify_win_event(logic.EVENT_OBJECT_CREATE),
+            logic.WIN_EVENT_CREATE)
+        self.assertEqual(
+            logic.classify_win_event(logic.EVENT_OBJECT_SHOW),
+            logic.WIN_EVENT_SHOW)
+
+    def test_hide_reorder_destroy_are_ignored(self):
+        """HIDE/REORDER/DESTROY 在钩子区间内，但必须忽略。"""
+        for event in (0x8001, 0x8003, 0x8004):
+            self.assertEqual(
+                logic.classify_win_event(event), logic.WIN_EVENT_IGNORE)
+
+
 class FirstDisabledTest(unittest.TestCase):
     """判断 owner 是否被模态弹框禁用。"""
 

@@ -21,10 +21,6 @@ from plugins.explorer_tabs.frame import TabsFrame
 from plugins.explorer_tabs.shortcuts import KeyboardHook
 from plugins.explorer_tabs.shell import ShellWindows
 
-EVENT_OBJECT_CREATE = 0x8000
-EVENT_OBJECT_SHOW = 0x8002
-EVENT_OBJECT_FOCUS = 0x8005
-EVENT_OBJECT_SELECTION = 0x8006
 EVENT_SYSTEM_CAPTURESTART = 0x0008
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
@@ -487,7 +483,7 @@ class ExplorerTabsManager(QObject):
         # 资源管理器会复用已经接管的窗口，而不是新建窗口，此时只有
         # 焦点/选中项变化，没有新的 CabinetWClass 可以接管。
         self._hook = win32.user32.SetWinEventHook(
-            EVENT_OBJECT_CREATE, EVENT_OBJECT_SELECTION, None,
+            logic.EVENT_OBJECT_CREATE, logic.EVENT_OBJECT_SELECTION, None,
             self._hook_proc, 0, 0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
         # 文件复制进度窗口是 WS_EX_NOACTIVATE，点击不会激活/抬升；
@@ -544,10 +540,15 @@ class ExplorerTabsManager(QObject):
                       thread_id, event_time):
         """窗口创建/显示/焦点事件：接管新窗口或切到被复用的标签。"""
         hwnd = int(hwnd)
-        if event in (EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTION):
+        kind = logic.classify_win_event(event)
+        if kind == logic.WIN_EVENT_ACTIVATE:
             # 已经接管的窗口被外部程序（例如浏览器的「在文件夹中显示」）
             # 复用时，不会再创建新窗口，只能靠焦点/选中项变化把它切到前面。
             self._activate_managed(hwnd)
+            return
+        if kind == logic.WIN_EVENT_IGNORE:
+            # HIDE/REORDER/DESTROY 也在钩子区间内，不能走下面的 SHOW 逻辑，
+            # 否则会把已经显示或正在销毁的窗口重新藏起来。
             return
         if id_object != OBJID_WINDOW or id_child != 0:
             return
@@ -555,15 +556,15 @@ class ExplorerTabsManager(QObject):
             return
         if hwnd in self._managed:
             return
-        if event == EVENT_OBJECT_CREATE:
+        if kind == logic.WIN_EVENT_CREATE:
             # Win+E、双击文件夹、Ctrl+T 都会先创建一个真正的新窗口。
             # 创建时就把它藏起来，接管后再放进标签内容区，桌面上就
             # 不会弹出带标题栏的完整窗口。
             if self._is_new_window_candidate(hwnd):
                 self._watch_new_window(hwnd)
             return
-        # 资源管理器可能在创建之后（甚至在隐藏之后）再次 ShowWindow，
-        # 这里兜底重新藏一次。
+        # kind == WIN_EVENT_SHOW：资源管理器可能在创建之后（甚至在隐藏
+        # 之后）再次 ShowWindow，这里兜底重新藏一次。
         if hwnd == self._adopting:
             # 接管过程中 COM 调用会泵消息，SHOW 事件可能重入；建标签
             # 请求已经被取走，不能再走 _hide_for_handoff，否则会用停靠

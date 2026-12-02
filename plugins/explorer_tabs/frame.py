@@ -502,13 +502,18 @@ class TabsFrame(QWidget):
         return popups
 
     def _modal_owner(self):
-        """返回被模态弹框禁用的标签窗口句柄，没有时返回 ``0``。
+        """返回被模态弹框禁用的 owner 窗口句柄，没有时返回 ``0``。
 
-        资源管理器弹出真正的模态对话框时会禁用 owner，用户点标签窗口
+        资源管理器弹出真正的模态对话框时会禁用 owner，用户点 owner 窗口
         不会再有反应；非模态进度窗口不会禁用 owner。这是两种「长得一样」
         的弹框之间唯一可靠的差别。
+
+        标签被 ``SetParent`` 成子窗口后，弹框的 owner 可能被解析到顶层
+        外框，所以外框和标签窗口都要检查。
         """
-        alive = [hwnd for hwnd in self._windows if win32.is_window(hwnd)]
+        frame = int(self.winId())
+        alive = [frame] if win32.is_window(frame) else []
+        alive += [hwnd for hwnd in self._windows if win32.is_window(hwnd)]
         if not alive:
             return 0
         return logic.first_disabled(alive, win32.is_window_enabled)
